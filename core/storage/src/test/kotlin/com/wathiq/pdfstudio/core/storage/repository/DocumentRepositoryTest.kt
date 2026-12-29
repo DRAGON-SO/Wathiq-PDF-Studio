@@ -2,6 +2,9 @@ package com.wathiq.pdfstudio.core.storage.repository
 
 import app.cash.turbine.test
 import com.wathiq.pdfstudio.core.common.model.DocumentUri
+import com.wathiq.pdfstudio.core.common.model.OperationHistoryEntry
+import com.wathiq.pdfstudio.core.common.model.OperationStatus
+import com.wathiq.pdfstudio.core.common.model.OperationType
 import com.wathiq.pdfstudio.core.common.model.StorageError
 import com.wathiq.pdfstudio.core.common.model.StorageErrorCode
 import com.wathiq.pdfstudio.core.common.model.StorageResult
@@ -23,6 +26,7 @@ import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -32,6 +36,7 @@ class DocumentRepositoryTest {
 
     private lateinit var fakeDao: FakeRecentDocumentDao
     private lateinit var fakeFolderDao: FakeAuthorizedFolderDao
+    private lateinit var fakeHistoryRepository: FakeOperationHistoryRepository
     private lateinit var fakeGateway: FakeSafStorageGateway
     private lateinit var repository: DefaultDocumentRepository
     private val testDispatcher = StandardTestDispatcher()
@@ -40,6 +45,7 @@ class DocumentRepositoryTest {
     fun setup() {
         fakeDao = FakeRecentDocumentDao()
         fakeFolderDao = FakeAuthorizedFolderDao()
+        fakeHistoryRepository = FakeOperationHistoryRepository()
         fakeGateway = FakeSafStorageGateway()
         val dispatchers = object : DispatcherProvider {
             override val main: CoroutineDispatcher = testDispatcher
@@ -50,6 +56,7 @@ class DocumentRepositoryTest {
             storageGateway = fakeGateway,
             recentDocumentDao = fakeDao,
             authorizedFolderDao = fakeFolderDao,
+            operationRecorder = DocumentOperationRecorder(fakeHistoryRepository),
             dispatchers = dispatchers
         )
     }
@@ -499,6 +506,121 @@ class DocumentRepositoryTest {
             assertFalse(fakeDao.getByUri(revokedUri.value)!!.isAvailable)
         }
 
+    @Test
+    fun `24_operations record SUCCESS and FAILURE entries with sourceUri and outputUri`() =
+        runTest(testDispatcher) {
+            val docUri = DocumentUri("content://provider/docs/contract.pdf")
+            val missingUri = DocumentUri("content://provider/docs/missing.pdf")
+            val folderUri = DocumentUri("content://provider/tree/legal")
+            fakeGateway.putFile(docUri, "contract.pdf", sizeBytes = 4096L)
+            fakeGateway.putFileInFolder(
+                folderUri = folderUri,
+                fileUri = DocumentUri("content://provider/tree/legal/a.pdf"),
+                name = "a.pdf",
+                sizeBytes = 1024L
+            )
+
+            assertTrue(repository.importDocument(docUri) is StorageResult.Success)
+            assertTrue(repository.importDocument(missingUri) is StorageResult.Failure)
+            assertTrue(repository.authorizeAndSyncFolder(folderUri) is StorageResult.Success)
+            assertTrue(repository.syncAuthorizedFolders() is StorageResult.Success)
+            assertTrue(repository.prepareShare(docUri) is StorageResult.Success)
+            val renamed = repository.renameDocument(docUri, "contract_v2.pdf")
+            assertTrue(renamed is StorageResult.Success)
+            val renamedUri = (renamed as StorageResult.Success).data.uri
+            assertTrue(repository.markAsOpened(renamedUri) is StorageResult.Success)
+            assertTrue(repository.removeFromLibrary(renamedUri) is StorageResult.Success)
+            assertTrue(repository.removeAuthorizedFolder(folderUri, removeDocumentsFromLibrary = true) is StorageResult.Success)
+
+            val recorded = fakeHistoryRepository.recordedEntries()
+            assertEquals(9, recorded.size)
+
+            assertEquals(OperationType.IMPORT_DOCUMENT, recorded[0].operationType)
+            assertEquals(OperationStatus.SUCCESS, recorded[0].status)
+            assertEquals(docUri.value, recorded[0].sourceUri)
+            assertNull(recorded[0].outputUri)
+
+            assertEquals(OperationType.IMPORT_DOCUMENT, recorded[1].operationType)
+            assertEquals(OperationStatus.FAILURE, recorded[1].status)
+            assertEquals(missingUri.value, recorded[1].sourceUri)
+
+            assertEquals(OperationType.AUTHORIZE_FOLDER, recorded[2].operationType)
+            assertEquals(OperationStatus.SUCCESS, recorded[2].status)
+            assertEquals(folderUri.value, recorded[2].sourceUri)
+
+            assertEquals(OperationType.SYNC_FOLDERS, recorded[3].operationType)
+            assertEquals(OperationStatus.SUCCESS, recorded[3].status)
+
+            assertEquals(OperationType.SHARE_DOCUMENT, recorded[4].operationType)
+            assertEquals(OperationStatus.SUCCESS, recorded[4].status)
+            assertEquals(docUri.value, recorded[4].sourceUri)
+
+            assertEquals(OperationType.RENAME_DOCUMENT, recorded[5].operationType)
+            assertEquals(OperationStatus.SUCCESS, recorded[5].status)
+            assertEquals(docUri.value, recorded[5].sourceUri)
+            assertEquals(renamedUri.value, recorded[5].outputUri)
+
+            assertEquals(OperationType.OPEN_DOCUMENT, recorded[6].operationType)
+            assertEquals(OperationStatus.SUCCESS, recorded[6].status)
+            assertEquals(renamedUri.value, recorded[6].sourceUri)
+
+            assertEquals(OperationType.REMOVE_FROM_LIBRARY, recorded[7].operationType)
+            assertEquals(OperationStatus.SUCCESS, recorded[7].status)
+            assertEquals(renamedUri.value, recorded[7].sourceUri)
+
+            assertEquals(OperationType.REMOVE_FOLDER, recorded[8].operationType)
+            assertEquals(OperationStatus.SUCCESS, recorded[8].status)
+            assertEquals(folderUri.value, recorded[8].sourceUri)
+        }
+
+    @Test
+    fun `25_markAsOpened on unimported document does not double record IMPORT_DOCUMENT and OPEN_DOCUMENT`() =
+        runTest(testDispatcher) {
+            val uri = DocumentUri("content://provider/docs/direct_open.pdf")
+            fakeGateway.putFile(uri, "direct_open.pdf", sizeBytes = 2048L)
+
+            val result = repository.markAsOpened(uri)
+            assertTrue(result is StorageResult.Success)
+
+            val recorded = fakeHistoryRepository.recordedEntries()
+            assertEquals(1, recorded.size)
+            assertEquals(OperationType.OPEN_DOCUMENT, recorded[0].operationType)
+            assertEquals(OperationStatus.SUCCESS, recorded[0].status)
+            assertEquals(uri.value, recorded[0].sourceUri)
+        }
+
+    @Test
+    fun `26_history recording failure does not disrupt import, rename, or share`() =
+        runTest(testDispatcher) {
+            val uri = DocumentUri("content://provider/docs/resilient.pdf")
+            fakeGateway.putFile(uri, "resilient.pdf", sizeBytes = 1024L)
+            fakeHistoryRepository.throwOnRecord = true
+
+            val imported = repository.importDocument(uri)
+            assertTrue(imported is StorageResult.Success)
+
+            val share = repository.prepareShare(uri)
+            assertTrue(share is StorageResult.Success)
+
+            val renamed = repository.renameDocument(uri, "resilient_renamed.pdf")
+            assertTrue(renamed is StorageResult.Success)
+            assertEquals("resilient_renamed.pdf", (renamed as StorageResult.Success).data.displayName)
+        }
+
+    @Test
+    fun `27_internal availability checks do not flood operation history`() =
+        runTest(testDispatcher) {
+            val uri = DocumentUri("content://provider/docs/checked.pdf")
+            fakeGateway.putFile(uri, "checked.pdf", sizeBytes = 1024L)
+            repository.importDocument(uri)
+            fakeHistoryRepository.clearRecorded()
+
+            assertTrue(repository.verifyDocumentAvailability(uri) is StorageResult.Success)
+            assertTrue(repository.verifyAllDocumentsAvailability() is StorageResult.Success)
+
+            assertEquals(0, fakeHistoryRepository.recordedEntries().size)
+        }
+
     private class FakeRecentDocumentDao : RecentDocumentDao {
         private val items = MutableStateFlow<List<RecentDocumentEntity>>(emptyList())
 
@@ -741,6 +863,71 @@ class DocumentRepositoryTest {
                     lastModifiedEpochMs = 1_700_000_001_000L
                 )
             )
+        }
+    }
+
+    private class FakeOperationHistoryRepository : OperationHistoryRepository {
+        private val entries = MutableStateFlow<List<OperationHistoryEntry>>(emptyList())
+        private var nextId = 1L
+        var throwOnRecord: Boolean = false
+
+        fun recordedEntries(): List<OperationHistoryEntry> = entries.value
+        fun clearRecorded() {
+            entries.value = emptyList()
+        }
+
+        override fun observeHistory(): Flow<List<OperationHistoryEntry>> = entries
+
+        override fun observeHistoryByType(operationType: OperationType): Flow<List<OperationHistoryEntry>> =
+            entries.map { list -> list.filter { it.operationType == operationType } }
+
+        override fun observeHistoryByStatus(status: OperationStatus): Flow<List<OperationHistoryEntry>> =
+            entries.map { list -> list.filter { it.status == status } }
+
+        override suspend fun recordOperation(
+            operationType: OperationType,
+            sourceUri: String,
+            outputUri: String?,
+            status: OperationStatus,
+            createdAtEpochMs: Long
+        ): StorageResult<Long> {
+            if (throwOnRecord) {
+                return StorageResult.Failure(
+                    StorageError(StorageErrorCode.IO_ERROR, "Simulated history DB failure")
+                )
+            }
+            val id = nextId++
+            entries.value = entries.value + OperationHistoryEntry(
+                id = id,
+                operationType = operationType,
+                sourceUri = sourceUri,
+                outputUri = outputUri,
+                status = status,
+                createdAtEpochMs = createdAtEpochMs
+            )
+            return StorageResult.Success(id)
+        }
+
+        override suspend fun recordSafely(
+            operationType: OperationType,
+            sourceUri: String,
+            outputUri: String?,
+            status: OperationStatus,
+            createdAtEpochMs: Long
+        ) {
+            // Simulate resilience: even if DB fails, never throw to caller
+            if (throwOnRecord) return
+            recordOperation(operationType, sourceUri, outputUri, status, createdAtEpochMs)
+        }
+
+        override suspend fun deleteEntry(id: Long): StorageResult<Unit> {
+            entries.value = entries.value.filterNot { it.id == id }
+            return StorageResult.Success(Unit)
+        }
+
+        override suspend fun clearHistory(): StorageResult<Unit> {
+            entries.value = emptyList()
+            return StorageResult.Success(Unit)
         }
     }
 }

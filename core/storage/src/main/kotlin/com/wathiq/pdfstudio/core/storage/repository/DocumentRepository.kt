@@ -4,6 +4,7 @@ import com.wathiq.pdfstudio.core.common.model.AuthorizedFolder
 import com.wathiq.pdfstudio.core.common.model.DocumentSourceType
 import com.wathiq.pdfstudio.core.common.model.DocumentUri
 import com.wathiq.pdfstudio.core.common.model.ManagedDocument
+import com.wathiq.pdfstudio.core.common.model.OperationType
 import com.wathiq.pdfstudio.core.common.model.ShareDocumentPayload
 import com.wathiq.pdfstudio.core.common.model.StorageError
 import com.wathiq.pdfstudio.core.common.model.StorageErrorCode
@@ -64,6 +65,7 @@ class DefaultDocumentRepository @Inject constructor(
     private val storageGateway: SafStorageGateway,
     private val recentDocumentDao: RecentDocumentDao,
     private val authorizedFolderDao: AuthorizedFolderDao,
+    private val operationRecorder: DocumentOperationRecorder,
     private val dispatchers: DispatcherProvider
 ) : DocumentRepository {
 
@@ -103,16 +105,29 @@ class DefaultDocumentRepository @Inject constructor(
         uri: DocumentUri,
         takePersistablePermission: Boolean
     ): StorageResult<ManagedDocument> = withContext(dispatchers.io) {
+        val result = importDocumentInternal(uri, takePersistablePermission)
+        operationRecorder.recordResult(
+            operationType = OperationType.IMPORT_DOCUMENT,
+            sourceUri = uri,
+            result = result,
+            outputUriSelector = { doc -> doc.uri.takeIf { it != uri } }
+        )
+    }
+
+    private suspend fun importDocumentInternal(
+        uri: DocumentUri,
+        takePersistablePermission: Boolean
+    ): StorageResult<ManagedDocument> {
         if (takePersistablePermission) {
             val permResult = storageGateway.takePersistablePermission(uri, writeAccess = true)
             if (permResult is StorageResult.Failure) {
-                return@withContext permResult
+                return permResult
             }
         }
 
         val metadata = when (val inspected = storageGateway.inspectDocument(uri)) {
             is StorageResult.Success -> inspected.data
-            is StorageResult.Failure -> return@withContext inspected
+            is StorageResult.Failure -> return inspected
         }
 
         val now = System.currentTimeMillis()
@@ -135,7 +150,7 @@ class DefaultDocumentRepository @Inject constructor(
 
         recentDocumentDao.upsertPreservingMetadata(entity)
         val saved = recentDocumentDao.getByUri(uri.value) ?: entity
-        StorageResult.Success(saved.toDomain())
+        return StorageResult.Success(saved.toDomain())
     }
 
     override suspend fun authorizeAndSyncFolder(
@@ -143,17 +158,33 @@ class DefaultDocumentRepository @Inject constructor(
     ): StorageResult<List<ManagedDocument>> = withContext(dispatchers.io) {
         val permResult = storageGateway.takePersistablePermission(folderUri, writeAccess = true)
         if (permResult is StorageResult.Failure) {
-            return@withContext permResult
+            return@withContext operationRecorder.recordResult(
+                operationType = OperationType.AUTHORIZE_FOLDER,
+                sourceUri = folderUri,
+                result = permResult
+            )
         }
 
         val folderMeta = when (val inspected = storageGateway.inspectFolder(folderUri)) {
             is StorageResult.Success -> inspected.data
-            is StorageResult.Failure -> return@withContext inspected
+            is StorageResult.Failure -> {
+                return@withContext operationRecorder.recordResult(
+                    operationType = OperationType.AUTHORIZE_FOLDER,
+                    sourceUri = folderUri,
+                    result = inspected
+                )
+            }
         }
 
         val files = when (val listed = storageGateway.listFolderPdfDocuments(folderUri)) {
             is StorageResult.Success -> listed.data
-            is StorageResult.Failure -> return@withContext listed
+            is StorageResult.Failure -> {
+                return@withContext operationRecorder.recordResult(
+                    operationType = OperationType.AUTHORIZE_FOLDER,
+                    sourceUri = folderUri,
+                    result = listed
+                )
+            }
         }
 
         val now = System.currentTimeMillis()
@@ -168,7 +199,11 @@ class DefaultDocumentRepository @Inject constructor(
         )
 
         val imported = syncFolderDocuments(folderUri = folderUri, files = files, now = now)
-        StorageResult.Success(imported)
+        operationRecorder.recordResult(
+            operationType = OperationType.AUTHORIZE_FOLDER,
+            sourceUri = folderUri,
+            result = StorageResult.Success(imported)
+        )
     }
 
     override suspend fun removeAuthorizedFolder(
@@ -183,13 +218,23 @@ class DefaultDocumentRepository @Inject constructor(
                 folderUri = folderUri.value
             )
         }
-        StorageResult.Success(Unit)
+        operationRecorder.recordResult(
+            operationType = OperationType.REMOVE_FOLDER,
+            sourceUri = folderUri,
+            result = StorageResult.Success(Unit)
+        )
     }
 
     override suspend fun syncAuthorizedFolders(): StorageResult<Int> = withContext(dispatchers.io) {
         val folders = authorizedFolderDao.getAllFolders()
+        val syncSourceUri = folders.firstOrNull()?.let { DocumentUri(it.uri) }
+            ?: DocumentUri(LIBRARY_FOLDERS_SYNC_URI)
         if (folders.isEmpty()) {
-            return@withContext StorageResult.Success(0)
+            return@withContext operationRecorder.recordResult(
+                operationType = OperationType.SYNC_FOLDERS,
+                sourceUri = syncSourceUri,
+                result = StorageResult.Success(0)
+            )
         }
 
         var totalSynced = 0
@@ -231,10 +276,16 @@ class DefaultDocumentRepository @Inject constructor(
             }
         }
 
-        if (succeededFolders == 0 && lastFailure != null) {
-            return@withContext lastFailure
+        val result = if (succeededFolders == 0 && lastFailure != null) {
+            lastFailure
+        } else {
+            StorageResult.Success(totalSynced)
         }
-        StorageResult.Success(totalSynced)
+        operationRecorder.recordResult(
+            operationType = OperationType.SYNC_FOLDERS,
+            sourceUri = syncSourceUri,
+            result = result
+        )
     }
 
     private suspend fun syncFolderDocuments(
@@ -298,12 +349,16 @@ class DefaultDocumentRepository @Inject constructor(
 
     override suspend fun markAsOpened(uri: DocumentUri): StorageResult<Unit> =
         withContext(dispatchers.io) {
-            when (val inspected = storageGateway.inspectDocument(uri)) {
+            val result = when (val inspected = storageGateway.inspectDocument(uri)) {
                 is StorageResult.Success -> {
                     if (recentDocumentDao.getByUri(uri.value) == null) {
-                        val imported = importDocument(uri, takePersistablePermission = false)
+                        val imported = importDocumentInternal(uri, takePersistablePermission = false)
                         if (imported is StorageResult.Failure) {
-                            return@withContext imported
+                            return@withContext operationRecorder.recordResult(
+                                operationType = OperationType.OPEN_DOCUMENT,
+                                sourceUri = uri,
+                                result = imported
+                            )
                         }
                     }
                     recentDocumentDao.markOpened(uri.value, System.currentTimeMillis())
@@ -318,6 +373,11 @@ class DefaultDocumentRepository @Inject constructor(
                     inspected
                 }
             }
+            operationRecorder.recordResult(
+                operationType = OperationType.OPEN_DOCUMENT,
+                sourceUri = uri,
+                result = result
+            )
         }
 
     override suspend fun renameDocument(
@@ -325,16 +385,26 @@ class DefaultDocumentRepository @Inject constructor(
         newName: String
     ): StorageResult<ManagedDocument> = withContext(dispatchers.io) {
         val existing = recentDocumentDao.getByUri(uri.value)
-            ?: return@withContext StorageResult.Failure(
-                StorageError(
-                    code = StorageErrorCode.FILE_NOT_FOUND,
-                    message = "Document not found in library"
+            ?: return@withContext operationRecorder.recordResult(
+                operationType = OperationType.RENAME_DOCUMENT,
+                sourceUri = uri,
+                result = StorageResult.Failure(
+                    StorageError(
+                        code = StorageErrorCode.FILE_NOT_FOUND,
+                        message = "Document not found in library"
+                    )
                 )
             )
 
         val renamed = when (val result = storageGateway.renameDocument(uri, newName)) {
             is StorageResult.Success -> result.data
-            is StorageResult.Failure -> return@withContext result
+            is StorageResult.Failure -> {
+                return@withContext operationRecorder.recordResult(
+                    operationType = OperationType.RENAME_DOCUMENT,
+                    sourceUri = uri,
+                    result = result
+                )
+            }
         }
 
         recentDocumentDao.renameDocument(
@@ -350,29 +420,42 @@ class DefaultDocumentRepository @Inject constructor(
                 displayName = renamed.displayName,
                 lastModifiedEpochMs = renamed.lastModifiedEpochMs
             )
-        StorageResult.Success(updated.toDomain())
+        operationRecorder.recordResult(
+            operationType = OperationType.RENAME_DOCUMENT,
+            sourceUri = uri,
+            result = StorageResult.Success(updated.toDomain()),
+            outputUriSelector = { it.uri }
+        )
     }
 
     override suspend fun prepareShare(uri: DocumentUri): StorageResult<ShareDocumentPayload> =
         withContext(dispatchers.io) {
             if (!uri.value.startsWith("content://", ignoreCase = true)) {
-                return@withContext StorageResult.Failure(
-                    StorageError(
-                        code = StorageErrorCode.INVALID_URI,
-                        message = "Only content:// URIs can be safely shared"
+                return@withContext operationRecorder.recordResult(
+                    operationType = OperationType.SHARE_DOCUMENT,
+                    sourceUri = uri,
+                    result = StorageResult.Failure(
+                        StorageError(
+                            code = StorageErrorCode.INVALID_URI,
+                            message = "Only content:// URIs can be safely shared"
+                        )
                     )
                 )
             }
 
             val existing = recentDocumentDao.getByUri(uri.value)
-                ?: return@withContext StorageResult.Failure(
-                    StorageError(
-                        code = StorageErrorCode.FILE_NOT_FOUND,
-                        message = "Document not found in library"
+                ?: return@withContext operationRecorder.recordResult(
+                    operationType = OperationType.SHARE_DOCUMENT,
+                    sourceUri = uri,
+                    result = StorageResult.Failure(
+                        StorageError(
+                            code = StorageErrorCode.FILE_NOT_FOUND,
+                            message = "Document not found in library"
+                        )
                     )
                 )
 
-            when (val inspected = storageGateway.inspectDocument(uri)) {
+            val result = when (val inspected = storageGateway.inspectDocument(uri)) {
                 is StorageResult.Success -> {
                     if (!existing.isAvailable) {
                         recentDocumentDao.updateAvailability(existing.uri, true)
@@ -401,6 +484,11 @@ class DefaultDocumentRepository @Inject constructor(
                     inspected
                 }
             }
+            operationRecorder.recordResult(
+                operationType = OperationType.SHARE_DOCUMENT,
+                sourceUri = uri,
+                result = result
+            )
         }
 
     override suspend fun verifyDocumentAvailability(uri: DocumentUri): StorageResult<Boolean> =
@@ -487,9 +575,15 @@ class DefaultDocumentRepository @Inject constructor(
         withContext(dispatchers.io) {
             // Only removes the database index entry; never deletes the original file from storage.
             recentDocumentDao.deleteByUri(uri.value)
-            StorageResult.Success(Unit)
+            operationRecorder.recordResult(
+                operationType = OperationType.REMOVE_FROM_LIBRARY,
+                sourceUri = uri,
+                result = StorageResult.Success(Unit)
+            )
         }
 }
+
+private const val LIBRARY_FOLDERS_SYNC_URI = "wathiq://library/authorized_folders"
 
 private fun RecentDocumentEntity.toDomain(): ManagedDocument {
     val resolvedSource = runCatching { DocumentSourceType.valueOf(sourceType) }
