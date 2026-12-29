@@ -128,6 +128,27 @@ interface OperationHistoryDao {
     @Query("SELECT * FROM operation_history ORDER BY createdAtEpochMs DESC LIMIT 100")
     fun observeHistory(): Flow<List<OperationHistoryEntity>>
 
+    @Query("SELECT * FROM operation_history WHERE operationType = :operationType ORDER BY createdAtEpochMs DESC LIMIT 100")
+    fun observeByType(operationType: String): Flow<List<OperationHistoryEntity>>
+
+    @Query("SELECT * FROM operation_history WHERE status = :status ORDER BY createdAtEpochMs DESC LIMIT 100")
+    fun observeByStatus(status: String): Flow<List<OperationHistoryEntity>>
+
+    @Query("SELECT * FROM operation_history WHERE id = :id LIMIT 1")
+    suspend fun getById(id: Long): OperationHistoryEntity?
+
+    @Query("SELECT COUNT(*) FROM operation_history")
+    suspend fun count(): Int
+
     @Insert
     suspend fun insert(entry: OperationHistoryEntity)
+
+    @Insert
+    suspend fun insertAndReturnId(entry: OperationHistoryEntity): Long
+
+    @Query("DELETE FROM operation_history WHERE id = :id")
+    suspend fun deleteById(id: Long): Int
+
+    @Query("DELETE FROM operation_history")
+    suspend fun clearAll(): Int
 }

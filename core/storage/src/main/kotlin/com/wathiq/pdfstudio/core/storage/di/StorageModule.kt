@@ -3,7 +3,9 @@ package com.wathiq.pdfstudio.core.storage.di
 import com.wathiq.pdfstudio.core.common.preferences.DefaultDispatcherProvider
 import com.wathiq.pdfstudio.core.common.preferences.DispatcherProvider
 import com.wathiq.pdfstudio.core.storage.repository.DefaultDocumentRepository
+import com.wathiq.pdfstudio.core.storage.repository.DefaultOperationHistoryRepository
 import com.wathiq.pdfstudio.core.storage.repository.DocumentRepository
+import com.wathiq.pdfstudio.core.storage.repository.OperationHistoryRepository
 import com.wathiq.pdfstudio.core.storage.uri.SafStorageGateway
 import com.wathiq.pdfstudio.core.storage.uri.SafeStorageManager
 import dagger.Binds
@@ -24,6 +26,10 @@ abstract class StorageModule {
     @Binds
     @Singleton
     abstract fun bindDocumentRepository(impl: DefaultDocumentRepository): DocumentRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindOperationHistoryRepository(impl: DefaultOperationHistoryRepository): OperationHistoryRepository
 
     companion object {
         @Provides
