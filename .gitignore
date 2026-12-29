@@ -1,0 +1,91 @@
+# ==============================================================================
+# WATHIQ PDF STUDIO - Android & Kotlin .gitignore
+# ==============================================================================
+
+# Built application files
+*.apk
+*.aab
+*.ap_
+*.aab
+*.dex
+
+# Files for the ART/Dalvik VM
+*.dex
+
+# Java class files
+*.class
+
+# Generated files
+bin/
+gen/
+out/
+release/
+build/
+**/build/
+
+# Gradle files
+.gradle/
+.gradle-cache/
+build/
+!gradle/wrapper/gradle-wrapper.jar
+
+# Local configuration file (sdk path, etc)
+local.properties
+
+# Android Studio / IntelliJ IDEA
+.idea/
+*.iml
+*.ipr
+*.iws
+.navigation/
+captures/
+.externalNativeBuild/
+.cxx/
+**/src/main/jniLibs/obj/
+
+# Keystore & signing files (NEVER commit signing keys)
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+signing.properties
+keystore.properties
+
+# Secrets, API keys, tokens, and environment files
+.env
+.env.*
+secrets.properties
+apikeys.properties
+google-services.json
+**/google-services.json
+*token*
+*secret*
+*.credentials
+
+# Logs & crash reports
+*.log
+hs_err_pid*.log
+
+# OS generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# User documents, test PDFs, and personal files (NEVER commit user data)
+*.pdf
+*.docx
+*.xlsx
+!docs/**
+!sample-assets/README.md
+user_data/
+temp_pdfs/
+test_documents/
+
+# OCR traineddata if downloaded locally (large binaries)
+*.traineddata
