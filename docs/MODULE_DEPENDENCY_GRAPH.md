@@ -28,7 +28,7 @@ flowchart TD
     C_DESIGN --> C_COMMON
     C_DB --> C_COMMON
     C_STORE --> C_COMMON
-    C_SEC --> C_PDF & C_COMMON
+    C_SEC --> C_COMMON
     C_PDF --> C_COMMON
 ```
 
