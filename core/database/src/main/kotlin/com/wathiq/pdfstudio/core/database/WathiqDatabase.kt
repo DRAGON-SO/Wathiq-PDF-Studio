@@ -26,7 +26,7 @@ import javax.inject.Singleton
         OperationHistoryEntity::class
     ],
     version = 2,
-    exportSchema = false
+    exportSchema = true
 )
 abstract class WathiqDatabase : RoomDatabase() {
     abstract fun recentDocumentDao(): RecentDocumentDao

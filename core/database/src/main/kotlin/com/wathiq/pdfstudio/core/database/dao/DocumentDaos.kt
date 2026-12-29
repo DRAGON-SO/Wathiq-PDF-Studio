@@ -27,6 +27,12 @@ interface RecentDocumentDao {
     @Query("SELECT * FROM recent_documents WHERE uri = :uri LIMIT 1")
     suspend fun getByUri(uri: String): RecentDocumentEntity?
 
+    @Query("SELECT * FROM recent_documents")
+    suspend fun getAllDocumentsSnapshot(): List<RecentDocumentEntity>
+
+    @Query("SELECT * FROM recent_documents WHERE sourceType = :sourceType AND sourceFolderUri = :folderUri")
+    suspend fun getBySourceFolder(sourceType: String, folderUri: String): List<RecentDocumentEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(document: RecentDocumentEntity)
 
@@ -55,6 +61,12 @@ interface RecentDocumentDao {
 
     @Query("UPDATE recent_documents SET isAvailable = :isAvailable WHERE uri = :uri")
     suspend fun updateAvailability(uri: String, isAvailable: Boolean)
+
+    @Query("UPDATE recent_documents SET isAvailable = :isAvailable WHERE uri IN (:uris)")
+    suspend fun updateAvailabilityForUris(uris: List<String>, isAvailable: Boolean)
+
+    @Query("UPDATE recent_documents SET isAvailable = :isAvailable WHERE sourceType = :sourceType AND sourceFolderUri = :folderUri")
+    suspend fun updateAvailabilityBySourceFolder(sourceType: String, folderUri: String, isAvailable: Boolean)
 
     @Transaction
     suspend fun renameDocument(

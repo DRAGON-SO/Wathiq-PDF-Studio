@@ -210,6 +210,161 @@ class DocumentRepositoryTest {
         assertTrue(fakeGateway.exists(uri))
     }
 
+    @Test
+    fun `11_syncAuthorizedFolders marks externally deleted file unavailable while preserving record and favorite`() =
+        runTest(testDispatcher) {
+            val folderUri = DocumentUri("content://provider/tree/contracts")
+            val doc1 = DocumentUri("content://provider/tree/contracts/a.pdf")
+            val doc2 = DocumentUri("content://provider/tree/contracts/b.pdf")
+            fakeGateway.putFileInFolder(folderUri, doc1, "a.pdf")
+            fakeGateway.putFileInFolder(folderUri, doc2, "b.pdf")
+
+            val initial = repository.authorizeAndSyncFolder(folderUri)
+            assertTrue(initial is StorageResult.Success)
+            repository.setFavorite(doc2, true)
+            repository.markAsOpened(doc2)
+
+            // Externally delete doc2 from folder
+            fakeGateway.deleteFileExternally(doc2)
+
+            val syncResult = repository.syncAuthorizedFolders()
+            assertTrue(syncResult is StorageResult.Success)
+            assertEquals(1, (syncResult as StorageResult.Success).data)
+
+            val savedDoc1 = fakeDao.getByUri(doc1.value)!!
+            val savedDoc2 = fakeDao.getByUri(doc2.value)!!
+            assertTrue(savedDoc1.isAvailable)
+            assertFalse(savedDoc2.isAvailable)
+            assertTrue("Favorite flag must be preserved", savedDoc2.isFavorite)
+            assertTrue("Last opened timestamp must be preserved", savedDoc2.lastOpenedAtEpochMs > 0L)
+        }
+
+    @Test
+    fun `12_syncAuthorizedFolders marks folder documents unavailable when folder permission is revoked`() =
+        runTest(testDispatcher) {
+            val folderUri = DocumentUri("content://provider/tree/work")
+            val docUri = DocumentUri("content://provider/tree/work/report.pdf")
+            fakeGateway.putFileInFolder(folderUri, docUri, "report.pdf")
+            repository.authorizeAndSyncFolder(folderUri)
+            repository.setFavorite(docUri, true)
+
+            // Simulate user revoking SAF tree permission
+            fakeGateway.revokedUris.add(folderUri)
+
+            val syncResult = repository.syncAuthorizedFolders()
+            assertTrue(syncResult is StorageResult.Failure)
+            assertEquals(StorageErrorCode.PERMISSION_REVOKED, (syncResult as StorageResult.Failure).error.code)
+
+            val saved = fakeDao.getByUri(docUri.value)!!
+            assertFalse(saved.isAvailable)
+            assertTrue("Favorite flag must be preserved on permission loss", saved.isFavorite)
+        }
+
+    @Test
+    fun `13_syncAuthorizedFolders does not mark files unavailable on transient IO error`() =
+        runTest(testDispatcher) {
+            val folderUri = DocumentUri("content://provider/tree/cloud")
+            val docUri = DocumentUri("content://provider/tree/cloud/manual.pdf")
+            fakeGateway.putFileInFolder(folderUri, docUri, "manual.pdf")
+            repository.authorizeAndSyncFolder(folderUri)
+
+            // Simulate temporary I/O failure (e.g. provider busy / transient error)
+            fakeGateway.transientIoErrorUris.add(folderUri)
+
+            val syncResult = repository.syncAuthorizedFolders()
+            assertTrue(syncResult is StorageResult.Failure)
+            assertEquals(StorageErrorCode.IO_ERROR, (syncResult as StorageResult.Failure).error.code)
+
+            val saved = fakeDao.getByUri(docUri.value)!!
+            assertTrue("Transient error must NOT mark file unavailable", saved.isAvailable)
+        }
+
+    @Test
+    fun `14_syncAuthorizedFolders prevents duplicate records and preserves favorites on resync`() =
+        runTest(testDispatcher) {
+            val folderUri = DocumentUri("content://provider/tree/archive")
+            val docUri = DocumentUri("content://provider/tree/archive/statement.pdf")
+            fakeGateway.putFileInFolder(folderUri, docUri, "statement.pdf", sizeBytes = 1024L)
+            repository.authorizeAndSyncFolder(folderUri)
+            repository.setFavorite(docUri, true)
+
+            // Update size and resync multiple times
+            fakeGateway.putFileInFolder(folderUri, docUri, "statement.pdf", sizeBytes = 2048L)
+            repository.syncAuthorizedFolders()
+            repository.syncAuthorizedFolders()
+
+            assertEquals(1, fakeDao.count())
+            val saved = fakeDao.getByUri(docUri.value)!!
+            assertTrue(saved.isFavorite)
+            assertEquals(2048L, saved.sizeBytes)
+            assertTrue(saved.isAvailable)
+        }
+
+    @Test
+    fun `15_syncAuthorizedFolders does not affect single files or other authorized folders`() =
+        runTest(testDispatcher) {
+            val singleUri = DocumentUri("content://provider/docs/standalone.pdf")
+            fakeGateway.putFile(singleUri, "standalone.pdf")
+            repository.importDocument(singleUri)
+
+            val folderA = DocumentUri("content://provider/tree/folderA")
+            val docA = DocumentUri("content://provider/tree/folderA/a.pdf")
+            fakeGateway.putFileInFolder(folderA, docA, "a.pdf")
+            repository.authorizeAndSyncFolder(folderA)
+
+            val folderB = DocumentUri("content://provider/tree/folderB")
+            val docB = DocumentUri("content://provider/tree/folderB/b.pdf")
+            fakeGateway.putFileInFolder(folderB, docB, "b.pdf")
+            repository.authorizeAndSyncFolder(folderB)
+
+            // Revoke folderA only
+            fakeGateway.revokedUris.add(folderA)
+
+            val syncResult = repository.syncAuthorizedFolders()
+            assertTrue(syncResult is StorageResult.Success)
+            assertFalse(fakeDao.getByUri(docA.value)!!.isAvailable)
+            assertTrue("Single-file import must stay available", fakeDao.getByUri(singleUri.value)!!.isAvailable)
+            assertTrue("Other folder doc must stay available", fakeDao.getByUri(docB.value)!!.isAvailable)
+        }
+
+    @Test
+    fun `16_verifyAllDocumentsAvailability distinguishes permission revocation from transient IO errors`() =
+        runTest(testDispatcher) {
+            val okUri = DocumentUri("content://provider/docs/ok.pdf")
+            val deletedUri = DocumentUri("content://provider/docs/deleted.pdf")
+            val revokedUri = DocumentUri("content://provider/docs/revoked.pdf")
+            val transientUri = DocumentUri("content://provider/docs/transient.pdf")
+
+            fakeGateway.putFile(okUri, "ok.pdf")
+            fakeGateway.putFile(deletedUri, "deleted.pdf")
+            fakeGateway.putFile(revokedUri, "revoked.pdf")
+            fakeGateway.putFile(transientUri, "transient.pdf")
+
+            repository.importDocument(okUri)
+            repository.importDocument(deletedUri)
+            repository.importDocument(revokedUri)
+            repository.importDocument(transientUri)
+
+            fakeGateway.deleteFileExternally(deletedUri)
+            fakeGateway.revokedUris.add(revokedUri)
+            fakeGateway.transientIoErrorUris.add(transientUri)
+
+            val result = repository.verifyAllDocumentsAvailability()
+            assertTrue(result is StorageResult.Success)
+            val report = (result as StorageResult.Success).data
+
+            assertEquals(4, report.totalChecked)
+            assertEquals(1, report.availableCount)
+            assertEquals(2, report.unavailableCount)
+            assertEquals(1, report.permissionRevokedCount)
+            assertEquals(1, report.transientErrorCount)
+
+            assertTrue(fakeDao.getByUri(okUri.value)!!.isAvailable)
+            assertFalse(fakeDao.getByUri(deletedUri.value)!!.isAvailable)
+            assertFalse(fakeDao.getByUri(revokedUri.value)!!.isAvailable)
+            assertTrue("Transient IO error must keep availability true", fakeDao.getByUri(transientUri.value)!!.isAvailable)
+        }
+
     private class FakeRecentDocumentDao : RecentDocumentDao {
         private val items = MutableStateFlow<List<RecentDocumentEntity>>(emptyList())
 
@@ -236,6 +391,15 @@ class DocumentRepositoryTest {
         override suspend fun getByUri(uri: String): RecentDocumentEntity? =
             items.value.firstOrNull { it.uri == uri }
 
+        override suspend fun getAllDocumentsSnapshot(): List<RecentDocumentEntity> =
+            items.value
+
+        override suspend fun getBySourceFolder(
+            sourceType: String,
+            folderUri: String
+        ): List<RecentDocumentEntity> =
+            items.value.filter { it.sourceType == sourceType && it.sourceFolderUri == folderUri }
+
         override suspend fun upsert(document: RecentDocumentEntity) {
             items.value = items.value.filterNot { it.uri == document.uri } + document
         }
@@ -255,6 +419,27 @@ class DocumentRepositoryTest {
         override suspend fun updateAvailability(uri: String, isAvailable: Boolean) {
             items.value = items.value.map {
                 if (it.uri == uri) it.copy(isAvailable = isAvailable) else it
+            }
+        }
+
+        override suspend fun updateAvailabilityForUris(uris: List<String>, isAvailable: Boolean) {
+            val uriSet = uris.toSet()
+            items.value = items.value.map {
+                if (it.uri in uriSet) it.copy(isAvailable = isAvailable) else it
+            }
+        }
+
+        override suspend fun updateAvailabilityBySourceFolder(
+            sourceType: String,
+            folderUri: String,
+            isAvailable: Boolean
+        ) {
+            items.value = items.value.map {
+                if (it.sourceType == sourceType && it.sourceFolderUri == folderUri) {
+                    it.copy(isAvailable = isAvailable)
+                } else {
+                    it
+                }
             }
         }
 
@@ -286,7 +471,10 @@ class DocumentRepositoryTest {
 
     private class FakeSafStorageGateway : SafStorageGateway {
         private val files = linkedMapOf<DocumentUri, StorageDocumentMetadata>()
+        private val folderChildren = linkedMapOf<DocumentUri, LinkedHashSet<DocumentUri>>()
         val failRenameFor = mutableSetOf<DocumentUri>()
+        val revokedUris = mutableSetOf<DocumentUri>()
+        val transientIoErrorUris = mutableSetOf<DocumentUri>()
 
         fun putFile(uri: DocumentUri, name: String, sizeBytes: Long = 1024L) {
             files[uri] = StorageDocumentMetadata(
@@ -298,8 +486,19 @@ class DocumentRepositoryTest {
             )
         }
 
+        fun putFileInFolder(
+            folderUri: DocumentUri,
+            fileUri: DocumentUri,
+            name: String,
+            sizeBytes: Long = 1024L
+        ) {
+            putFile(fileUri, name, sizeBytes)
+            folderChildren.getOrPut(folderUri) { linkedSetOf() }.add(fileUri)
+        }
+
         fun deleteFileExternally(uri: DocumentUri) {
             files.remove(uri)
+            folderChildren.values.forEach { it.remove(uri) }
         }
 
         fun exists(uri: DocumentUri): Boolean = files.containsKey(uri)
@@ -313,15 +512,31 @@ class DocumentRepositoryTest {
                     StorageError(StorageErrorCode.INVALID_URI, "Invalid URI scheme")
                 )
             }
+            if (uri in revokedUris) {
+                return StorageResult.Failure(
+                    StorageError(StorageErrorCode.PERMISSION_REVOKED, "Permission revoked")
+                )
+            }
             return StorageResult.Success(Unit)
         }
 
-        override suspend fun isUriAccessible(uri: DocumentUri): Boolean = files.containsKey(uri)
+        override suspend fun isUriAccessible(uri: DocumentUri): Boolean =
+            uri !in revokedUris && uri !in transientIoErrorUris && files.containsKey(uri)
 
         override suspend fun inspectDocument(uri: DocumentUri): StorageResult<StorageDocumentMetadata> {
             if (!uri.value.startsWith("content://") && !uri.value.startsWith("file://")) {
                 return StorageResult.Failure(
                     StorageError(StorageErrorCode.INVALID_URI, "Invalid URI scheme")
+                )
+            }
+            if (uri in revokedUris) {
+                return StorageResult.Failure(
+                    StorageError(StorageErrorCode.PERMISSION_REVOKED, "Permission revoked")
+                )
+            }
+            if (uri in transientIoErrorUris) {
+                return StorageResult.Failure(
+                    StorageError(StorageErrorCode.IO_ERROR, "Transient I/O error")
                 )
             }
             val file = files[uri] ?: return StorageResult.Failure(
@@ -331,11 +546,32 @@ class DocumentRepositoryTest {
         }
 
         override suspend fun inspectFolder(folderUri: DocumentUri): StorageResult<StorageFolderMetadata> =
-            StorageResult.Success(StorageFolderMetadata(folderUri, "Docs"))
+            when (folderUri) {
+                in revokedUris -> StorageResult.Failure(
+                    StorageError(StorageErrorCode.PERMISSION_REVOKED, "Folder permission revoked")
+                )
+                in transientIoErrorUris -> StorageResult.Failure(
+                    StorageError(StorageErrorCode.IO_ERROR, "Transient folder I/O error")
+                )
+                else -> StorageResult.Success(StorageFolderMetadata(folderUri, "Docs"))
+            }
 
         override suspend fun listFolderPdfDocuments(
             folderUri: DocumentUri
-        ): StorageResult<List<StorageDocumentMetadata>> = StorageResult.Success(files.values.toList())
+        ): StorageResult<List<StorageDocumentMetadata>> {
+            if (folderUri in revokedUris) {
+                return StorageResult.Failure(
+                    StorageError(StorageErrorCode.PERMISSION_REVOKED, "Folder permission revoked")
+                )
+            }
+            if (folderUri in transientIoErrorUris) {
+                return StorageResult.Failure(
+                    StorageError(StorageErrorCode.IO_ERROR, "Transient folder I/O error")
+                )
+            }
+            val childUris = folderChildren[folderUri] ?: return StorageResult.Success(emptyList())
+            return StorageResult.Success(childUris.mapNotNull { files[it] })
+        }
 
         override suspend fun renameDocument(
             uri: DocumentUri,

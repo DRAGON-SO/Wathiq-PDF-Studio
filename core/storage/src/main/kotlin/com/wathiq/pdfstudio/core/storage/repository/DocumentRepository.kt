@@ -38,8 +38,17 @@ interface DocumentRepository {
     suspend fun markAsOpened(uri: DocumentUri): StorageResult<Unit>
     suspend fun renameDocument(uri: DocumentUri, newName: String): StorageResult<ManagedDocument>
     suspend fun verifyDocumentAvailability(uri: DocumentUri): StorageResult<Boolean>
+    suspend fun verifyAllDocumentsAvailability(): StorageResult<LibraryAvailabilityReport>
     suspend fun removeFromLibrary(uri: DocumentUri): StorageResult<Unit>
 }
+
+data class LibraryAvailabilityReport(
+    val totalChecked: Int,
+    val availableCount: Int,
+    val unavailableCount: Int,
+    val permissionRevokedCount: Int,
+    val transientErrorCount: Int
+)
 
 @Singleton
 class DefaultDocumentRepository @Inject constructor(
@@ -170,13 +179,24 @@ class DefaultDocumentRepository @Inject constructor(
 
     override suspend fun syncAuthorizedFolders(): StorageResult<Int> = withContext(dispatchers.io) {
         val folders = authorizedFolderDao.getAllFolders()
+        if (folders.isEmpty()) {
+            return@withContext StorageResult.Success(0)
+        }
+
         var totalSynced = 0
+        var succeededFolders = 0
+        var lastFailure: StorageResult.Failure? = null
+
         for (folder in folders) {
             val folderUri = DocumentUri(folder.uri)
             when (val listed = storageGateway.listFolderPdfDocuments(folderUri)) {
                 is StorageResult.Success -> {
+                    succeededFolders++
                     val now = System.currentTimeMillis()
+                    val listedUris = HashSet<String>(listed.data.size)
+
                     for (fileMeta in listed.data) {
+                        listedUris.add(fileMeta.uri.value)
                         val existing = recentDocumentDao.getByUri(fileMeta.uri.value)
                         val entity = RecentDocumentEntity(
                             uri = fileMeta.uri.value,
@@ -196,12 +216,46 @@ class DefaultDocumentRepository @Inject constructor(
                         recentDocumentDao.upsertPreservingMetadata(entity)
                         totalSynced++
                     }
+
+                    // Mark documents previously synced from this folder that no longer exist externally as unavailable,
+                    // without deleting their records or affecting favorites, metadata, or files from other sources.
+                    val existingFolderDocs = recentDocumentDao.getBySourceFolder(
+                        sourceType = DocumentSourceType.AUTHORIZED_FOLDER.name,
+                        folderUri = folder.uri
+                    )
+                    val missingUris = existingFolderDocs
+                        .filter { it.uri !in listedUris && it.isAvailable }
+                        .map { it.uri }
+                    if (missingUris.isNotEmpty()) {
+                        recentDocumentDao.updateAvailabilityForUris(missingUris, false)
+                    }
+
                     authorizedFolderDao.updateLastSynced(folder.uri, now)
                 }
                 is StorageResult.Failure -> {
-                    // Folder may have been deleted or permission revoked; keep existing records marked unavailable if needed
+                    lastFailure = listed
+                    when (listed.error.code) {
+                        StorageErrorCode.PERMISSION_REVOKED,
+                        StorageErrorCode.FILE_NOT_FOUND -> {
+                            recentDocumentDao.updateAvailabilityBySourceFolder(
+                                sourceType = DocumentSourceType.AUTHORIZED_FOLDER.name,
+                                folderUri = folder.uri,
+                                isAvailable = false
+                            )
+                        }
+                        // Do not treat transient I/O or temporary access errors as external deletion.
+                        StorageErrorCode.IO_ERROR,
+                        StorageErrorCode.INVALID_URI,
+                        StorageErrorCode.UNSUPPORTED_MIME_TYPE,
+                        StorageErrorCode.RENAME_UNSUPPORTED,
+                        StorageErrorCode.RENAME_FAILED -> Unit
+                    }
                 }
             }
+        }
+
+        if (succeededFolders == 0 && lastFailure != null) {
+            return@withContext lastFailure
         }
         StorageResult.Success(totalSynced)
     }
@@ -221,23 +275,26 @@ class DefaultDocumentRepository @Inject constructor(
 
     override suspend fun markAsOpened(uri: DocumentUri): StorageResult<Unit> =
         withContext(dispatchers.io) {
-            if (!storageGateway.isUriAccessible(uri)) {
-                recentDocumentDao.updateAvailability(uri.value, false)
-                return@withContext StorageResult.Failure(
-                    StorageError(
-                        code = StorageErrorCode.FILE_NOT_FOUND,
-                        message = "Document is no longer accessible or was deleted externally"
-                    )
-                )
-            }
-            if (recentDocumentDao.getByUri(uri.value) == null) {
-                val imported = importDocument(uri, takePersistablePermission = false)
-                if (imported is StorageResult.Failure) {
-                    return@withContext imported
+            when (val inspected = storageGateway.inspectDocument(uri)) {
+                is StorageResult.Success -> {
+                    if (recentDocumentDao.getByUri(uri.value) == null) {
+                        val imported = importDocument(uri, takePersistablePermission = false)
+                        if (imported is StorageResult.Failure) {
+                            return@withContext imported
+                        }
+                    }
+                    recentDocumentDao.markOpened(uri.value, System.currentTimeMillis())
+                    StorageResult.Success(Unit)
+                }
+                is StorageResult.Failure -> {
+                    if (inspected.error.code == StorageErrorCode.FILE_NOT_FOUND ||
+                        inspected.error.code == StorageErrorCode.PERMISSION_REVOKED
+                    ) {
+                        recentDocumentDao.updateAvailability(uri.value, false)
+                    }
+                    inspected
                 }
             }
-            recentDocumentDao.markOpened(uri.value, System.currentTimeMillis())
-            StorageResult.Success(Unit)
         }
 
     override suspend fun renameDocument(
@@ -275,9 +332,82 @@ class DefaultDocumentRepository @Inject constructor(
 
     override suspend fun verifyDocumentAvailability(uri: DocumentUri): StorageResult<Boolean> =
         withContext(dispatchers.io) {
-            val accessible = storageGateway.isUriAccessible(uri)
-            recentDocumentDao.updateAvailability(uri.value, accessible)
-            StorageResult.Success(accessible)
+            when (val inspected = storageGateway.inspectDocument(uri)) {
+                is StorageResult.Success -> {
+                    recentDocumentDao.updateAvailability(uri.value, true)
+                    StorageResult.Success(true)
+                }
+                is StorageResult.Failure -> {
+                    when (inspected.error.code) {
+                        StorageErrorCode.FILE_NOT_FOUND,
+                        StorageErrorCode.PERMISSION_REVOKED,
+                        StorageErrorCode.INVALID_URI,
+                        StorageErrorCode.UNSUPPORTED_MIME_TYPE -> {
+                            recentDocumentDao.updateAvailability(uri.value, false)
+                            StorageResult.Success(false)
+                        }
+                        // Do not mark document unavailable on transient I/O errors
+                        StorageErrorCode.IO_ERROR,
+                        StorageErrorCode.RENAME_UNSUPPORTED,
+                        StorageErrorCode.RENAME_FAILED -> inspected
+                    }
+                }
+            }
+        }
+
+    override suspend fun verifyAllDocumentsAvailability(): StorageResult<LibraryAvailabilityReport> =
+        withContext(dispatchers.io) {
+            val docs = recentDocumentDao.getAllDocumentsSnapshot()
+            var availableCount = 0
+            var unavailableCount = 0
+            var permissionRevokedCount = 0
+            var transientErrorCount = 0
+
+            for (doc in docs) {
+                val uri = DocumentUri(doc.uri)
+                when (val inspected = storageGateway.inspectDocument(uri)) {
+                    is StorageResult.Success -> {
+                        if (!doc.isAvailable) {
+                            recentDocumentDao.updateAvailability(doc.uri, true)
+                        }
+                        availableCount++
+                    }
+                    is StorageResult.Failure -> {
+                        when (inspected.error.code) {
+                            StorageErrorCode.PERMISSION_REVOKED -> {
+                                if (doc.isAvailable) {
+                                    recentDocumentDao.updateAvailability(doc.uri, false)
+                                }
+                                unavailableCount++
+                                permissionRevokedCount++
+                            }
+                            StorageErrorCode.FILE_NOT_FOUND,
+                            StorageErrorCode.INVALID_URI,
+                            StorageErrorCode.UNSUPPORTED_MIME_TYPE -> {
+                                if (doc.isAvailable) {
+                                    recentDocumentDao.updateAvailability(doc.uri, false)
+                                }
+                                unavailableCount++
+                            }
+                            StorageErrorCode.IO_ERROR,
+                            StorageErrorCode.RENAME_UNSUPPORTED,
+                            StorageErrorCode.RENAME_FAILED -> {
+                                transientErrorCount++
+                            }
+                        }
+                    }
+                }
+            }
+
+            StorageResult.Success(
+                LibraryAvailabilityReport(
+                    totalChecked = docs.size,
+                    availableCount = availableCount,
+                    unavailableCount = unavailableCount,
+                    permissionRevokedCount = permissionRevokedCount,
+                    transientErrorCount = transientErrorCount
+                )
+            )
         }
 
     override suspend fun removeFromLibrary(uri: DocumentUri): StorageResult<Unit> =
