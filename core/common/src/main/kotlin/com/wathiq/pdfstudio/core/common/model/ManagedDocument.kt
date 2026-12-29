@@ -40,3 +40,17 @@ sealed interface StorageResult<out T> {
     data class Success<out T>(val data: T) : StorageResult<T>
     data class Failure(val error: StorageError) : StorageResult<Nothing>
 }
+
+data class AuthorizedFolder(
+    val uri: DocumentUri,
+    val displayName: String,
+    val addedAtEpochMs: Long,
+    val lastSyncedAtEpochMs: Long
+)
+
+data class ShareDocumentPayload(
+    val uri: DocumentUri,
+    val displayName: String,
+    val mimeType: String = "application/pdf"
+)
+

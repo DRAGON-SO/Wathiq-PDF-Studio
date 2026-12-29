@@ -1,8 +1,10 @@
 package com.wathiq.pdfstudio.core.storage.repository
 
+import com.wathiq.pdfstudio.core.common.model.AuthorizedFolder
 import com.wathiq.pdfstudio.core.common.model.DocumentSourceType
 import com.wathiq.pdfstudio.core.common.model.DocumentUri
 import com.wathiq.pdfstudio.core.common.model.ManagedDocument
+import com.wathiq.pdfstudio.core.common.model.ShareDocumentPayload
 import com.wathiq.pdfstudio.core.common.model.StorageError
 import com.wathiq.pdfstudio.core.common.model.StorageErrorCode
 import com.wathiq.pdfstudio.core.common.model.StorageResult
@@ -12,6 +14,7 @@ import com.wathiq.pdfstudio.core.database.dao.RecentDocumentDao
 import com.wathiq.pdfstudio.core.database.entity.AuthorizedFolderEntity
 import com.wathiq.pdfstudio.core.database.entity.RecentDocumentEntity
 import com.wathiq.pdfstudio.core.storage.uri.SafStorageGateway
+import com.wathiq.pdfstudio.core.storage.uri.StorageDocumentMetadata
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
@@ -24,6 +27,7 @@ interface DocumentRepository {
     fun observeAllDocuments(): Flow<List<ManagedDocument>>
     fun observeRecentDocuments(): Flow<List<ManagedDocument>>
     fun observeFavorites(): Flow<List<ManagedDocument>>
+    fun observeAuthorizedFolders(): Flow<List<AuthorizedFolder>>
     fun searchDocuments(query: String): Flow<List<ManagedDocument>>
 
     suspend fun importDocument(
@@ -32,11 +36,16 @@ interface DocumentRepository {
     ): StorageResult<ManagedDocument>
 
     suspend fun authorizeAndSyncFolder(folderUri: DocumentUri): StorageResult<List<ManagedDocument>>
+    suspend fun removeAuthorizedFolder(
+        folderUri: DocumentUri,
+        removeDocumentsFromLibrary: Boolean = false
+    ): StorageResult<Unit>
     suspend fun syncAuthorizedFolders(): StorageResult<Int>
 
     suspend fun setFavorite(uri: DocumentUri, isFavorite: Boolean): StorageResult<Unit>
     suspend fun markAsOpened(uri: DocumentUri): StorageResult<Unit>
     suspend fun renameDocument(uri: DocumentUri, newName: String): StorageResult<ManagedDocument>
+    suspend fun prepareShare(uri: DocumentUri): StorageResult<ShareDocumentPayload>
     suspend fun verifyDocumentAvailability(uri: DocumentUri): StorageResult<Boolean>
     suspend fun verifyAllDocumentsAvailability(): StorageResult<LibraryAvailabilityReport>
     suspend fun removeFromLibrary(uri: DocumentUri): StorageResult<Unit>
@@ -71,6 +80,11 @@ class DefaultDocumentRepository @Inject constructor(
     override fun observeFavorites(): Flow<List<ManagedDocument>> =
         recentDocumentDao.observeFavorites()
             .map { entities -> entities.map { it.toDomain() } }
+            .flowOn(dispatchers.io)
+
+    override fun observeAuthorizedFolders(): Flow<List<AuthorizedFolder>> =
+        authorizedFolderDao.observeFolders()
+            .map { folders -> folders.map { it.toDomain() } }
             .flowOn(dispatchers.io)
 
     override fun searchDocuments(query: String): Flow<List<ManagedDocument>> {
@@ -143,38 +157,33 @@ class DefaultDocumentRepository @Inject constructor(
         }
 
         val now = System.currentTimeMillis()
+        val existingFolder = authorizedFolderDao.getByUri(folderUri.value)
         authorizedFolderDao.upsert(
             AuthorizedFolderEntity(
                 uri = folderUri.value,
                 displayName = folderMeta.displayName,
-                addedAtEpochMs = now,
+                addedAtEpochMs = existingFolder?.addedAtEpochMs?.takeIf { it > 0L } ?: now,
                 lastSyncedAtEpochMs = now
             )
         )
 
-        val imported = mutableListOf<ManagedDocument>()
-        for (fileMeta in files) {
-            val existing = recentDocumentDao.getByUri(fileMeta.uri.value)
-            val entity = RecentDocumentEntity(
-                uri = fileMeta.uri.value,
-                displayName = fileMeta.displayName,
-                sizeBytes = fileMeta.sizeBytes,
-                pageCount = existing?.pageCount ?: 0,
-                lastOpenedAtEpochMs = existing?.lastOpenedAtEpochMs ?: 0L,
-                isFavorite = existing?.isFavorite ?: false,
-                id = existing?.id?.ifBlank { null } ?: UUID.randomUUID().toString(),
-                mimeType = fileMeta.mimeType,
-                addedAtEpochMs = existing?.addedAtEpochMs?.takeIf { it > 0L } ?: now,
-                lastModifiedEpochMs = fileMeta.lastModifiedEpochMs,
-                isAvailable = true,
-                sourceType = DocumentSourceType.AUTHORIZED_FOLDER.name,
-                sourceFolderUri = folderUri.value
-            )
-            recentDocumentDao.upsertPreservingMetadata(entity)
-            imported.add((recentDocumentDao.getByUri(fileMeta.uri.value) ?: entity).toDomain())
-        }
-
+        val imported = syncFolderDocuments(folderUri = folderUri, files = files, now = now)
         StorageResult.Success(imported)
+    }
+
+    override suspend fun removeAuthorizedFolder(
+        folderUri: DocumentUri,
+        removeDocumentsFromLibrary: Boolean
+    ): StorageResult<Unit> = withContext(dispatchers.io) {
+        // Removes only database index entries; never deletes original files from storage.
+        authorizedFolderDao.deleteByUri(folderUri.value)
+        if (removeDocumentsFromLibrary) {
+            recentDocumentDao.deleteBySourceFolder(
+                sourceType = DocumentSourceType.AUTHORIZED_FOLDER.name,
+                folderUri = folderUri.value
+            )
+        }
+        StorageResult.Success(Unit)
     }
 
     override suspend fun syncAuthorizedFolders(): StorageResult<Int> = withContext(dispatchers.io) {
@@ -193,43 +202,11 @@ class DefaultDocumentRepository @Inject constructor(
                 is StorageResult.Success -> {
                     succeededFolders++
                     val now = System.currentTimeMillis()
-                    val listedUris = HashSet<String>(listed.data.size)
-
-                    for (fileMeta in listed.data) {
-                        listedUris.add(fileMeta.uri.value)
-                        val existing = recentDocumentDao.getByUri(fileMeta.uri.value)
-                        val entity = RecentDocumentEntity(
-                            uri = fileMeta.uri.value,
-                            displayName = fileMeta.displayName,
-                            sizeBytes = fileMeta.sizeBytes,
-                            pageCount = existing?.pageCount ?: 0,
-                            lastOpenedAtEpochMs = existing?.lastOpenedAtEpochMs ?: 0L,
-                            isFavorite = existing?.isFavorite ?: false,
-                            id = existing?.id?.ifBlank { null } ?: UUID.randomUUID().toString(),
-                            mimeType = fileMeta.mimeType,
-                            addedAtEpochMs = existing?.addedAtEpochMs?.takeIf { it > 0L } ?: now,
-                            lastModifiedEpochMs = fileMeta.lastModifiedEpochMs,
-                            isAvailable = true,
-                            sourceType = DocumentSourceType.AUTHORIZED_FOLDER.name,
-                            sourceFolderUri = folder.uri
-                        )
-                        recentDocumentDao.upsertPreservingMetadata(entity)
-                        totalSynced++
-                    }
-
-                    // Mark documents previously synced from this folder that no longer exist externally as unavailable,
-                    // without deleting their records or affecting favorites, metadata, or files from other sources.
-                    val existingFolderDocs = recentDocumentDao.getBySourceFolder(
-                        sourceType = DocumentSourceType.AUTHORIZED_FOLDER.name,
-                        folderUri = folder.uri
-                    )
-                    val missingUris = existingFolderDocs
-                        .filter { it.uri !in listedUris && it.isAvailable }
-                        .map { it.uri }
-                    if (missingUris.isNotEmpty()) {
-                        recentDocumentDao.updateAvailabilityForUris(missingUris, false)
-                    }
-
+                    totalSynced += syncFolderDocuments(
+                        folderUri = folderUri,
+                        files = listed.data,
+                        now = now
+                    ).size
                     authorizedFolderDao.updateLastSynced(folder.uri, now)
                 }
                 is StorageResult.Failure -> {
@@ -258,6 +235,52 @@ class DefaultDocumentRepository @Inject constructor(
             return@withContext lastFailure
         }
         StorageResult.Success(totalSynced)
+    }
+
+    private suspend fun syncFolderDocuments(
+        folderUri: DocumentUri,
+        files: List<StorageDocumentMetadata>,
+        now: Long
+    ): List<ManagedDocument> {
+        val listedUris = HashSet<String>(files.size)
+        val syncedDocs = mutableListOf<ManagedDocument>()
+
+        for (fileMeta in files) {
+            listedUris.add(fileMeta.uri.value)
+            val existing = recentDocumentDao.getByUri(fileMeta.uri.value)
+            val entity = RecentDocumentEntity(
+                uri = fileMeta.uri.value,
+                displayName = fileMeta.displayName,
+                sizeBytes = fileMeta.sizeBytes,
+                pageCount = existing?.pageCount ?: 0,
+                lastOpenedAtEpochMs = existing?.lastOpenedAtEpochMs ?: 0L,
+                isFavorite = existing?.isFavorite ?: false,
+                id = existing?.id?.ifBlank { null } ?: UUID.randomUUID().toString(),
+                mimeType = fileMeta.mimeType,
+                addedAtEpochMs = existing?.addedAtEpochMs?.takeIf { it > 0L } ?: now,
+                lastModifiedEpochMs = fileMeta.lastModifiedEpochMs,
+                isAvailable = true,
+                sourceType = DocumentSourceType.AUTHORIZED_FOLDER.name,
+                sourceFolderUri = folderUri.value
+            )
+            recentDocumentDao.upsertPreservingMetadata(entity)
+            syncedDocs.add((recentDocumentDao.getByUri(fileMeta.uri.value) ?: entity).toDomain())
+        }
+
+        // Mark documents previously synced from this folder that no longer exist externally as unavailable,
+        // without deleting their records or affecting favorites, metadata, or files from other sources.
+        val existingFolderDocs = recentDocumentDao.getBySourceFolder(
+            sourceType = DocumentSourceType.AUTHORIZED_FOLDER.name,
+            folderUri = folderUri.value
+        )
+        val missingUris = existingFolderDocs
+            .filter { it.uri !in listedUris && it.isAvailable }
+            .map { it.uri }
+        if (missingUris.isNotEmpty()) {
+            recentDocumentDao.updateAvailabilityForUris(missingUris, false)
+        }
+
+        return syncedDocs
     }
 
     override suspend fun setFavorite(uri: DocumentUri, isFavorite: Boolean): StorageResult<Unit> =
@@ -329,6 +352,56 @@ class DefaultDocumentRepository @Inject constructor(
             )
         StorageResult.Success(updated.toDomain())
     }
+
+    override suspend fun prepareShare(uri: DocumentUri): StorageResult<ShareDocumentPayload> =
+        withContext(dispatchers.io) {
+            if (!uri.value.startsWith("content://", ignoreCase = true)) {
+                return@withContext StorageResult.Failure(
+                    StorageError(
+                        code = StorageErrorCode.INVALID_URI,
+                        message = "Only content:// URIs can be safely shared"
+                    )
+                )
+            }
+
+            val existing = recentDocumentDao.getByUri(uri.value)
+                ?: return@withContext StorageResult.Failure(
+                    StorageError(
+                        code = StorageErrorCode.FILE_NOT_FOUND,
+                        message = "Document not found in library"
+                    )
+                )
+
+            when (val inspected = storageGateway.inspectDocument(uri)) {
+                is StorageResult.Success -> {
+                    if (!existing.isAvailable) {
+                        recentDocumentDao.updateAvailability(existing.uri, true)
+                    }
+                    StorageResult.Success(
+                        ShareDocumentPayload(
+                            uri = uri,
+                            displayName = existing.displayName.ifBlank { inspected.data.displayName },
+                            mimeType = inspected.data.mimeType
+                        )
+                    )
+                }
+                is StorageResult.Failure -> {
+                    when (inspected.error.code) {
+                        StorageErrorCode.FILE_NOT_FOUND,
+                        StorageErrorCode.PERMISSION_REVOKED,
+                        StorageErrorCode.INVALID_URI,
+                        StorageErrorCode.UNSUPPORTED_MIME_TYPE -> {
+                            recentDocumentDao.updateAvailability(existing.uri, false)
+                        }
+                        // Do not treat transient I/O errors as deletion.
+                        StorageErrorCode.IO_ERROR,
+                        StorageErrorCode.RENAME_UNSUPPORTED,
+                        StorageErrorCode.RENAME_FAILED -> Unit
+                    }
+                    inspected
+                }
+            }
+        }
 
     override suspend fun verifyDocumentAvailability(uri: DocumentUri): StorageResult<Boolean> =
         withContext(dispatchers.io) {
@@ -436,3 +509,11 @@ private fun RecentDocumentEntity.toDomain(): ManagedDocument {
         sourceFolderUri = sourceFolderUri?.let(::DocumentUri)
     )
 }
+
+private fun AuthorizedFolderEntity.toDomain(): AuthorizedFolder = AuthorizedFolder(
+    uri = DocumentUri(uri),
+    displayName = displayName,
+    addedAtEpochMs = addedAtEpochMs,
+    lastSyncedAtEpochMs = lastSyncedAtEpochMs
+)
+

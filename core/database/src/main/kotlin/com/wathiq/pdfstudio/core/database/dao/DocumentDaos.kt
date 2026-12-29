@@ -97,12 +97,18 @@ interface RecentDocumentDao {
 
     @Query("DELETE FROM recent_documents WHERE uri = :uri")
     suspend fun deleteByUri(uri: String)
+
+    @Query("DELETE FROM recent_documents WHERE sourceType = :sourceType AND sourceFolderUri = :folderUri")
+    suspend fun deleteBySourceFolder(sourceType: String, folderUri: String)
 }
 
 @Dao
 interface AuthorizedFolderDao {
     @Query("SELECT * FROM authorized_folders ORDER BY addedAtEpochMs DESC")
     fun observeFolders(): Flow<List<AuthorizedFolderEntity>>
+
+    @Query("SELECT * FROM authorized_folders WHERE uri = :uri LIMIT 1")
+    suspend fun getByUri(uri: String): AuthorizedFolderEntity?
 
     @Query("SELECT * FROM authorized_folders")
     suspend fun getAllFolders(): List<AuthorizedFolderEntity>

@@ -365,6 +365,140 @@ class DocumentRepositoryTest {
             assertTrue("Transient IO error must keep availability true", fakeDao.getByUri(transientUri.value)!!.isAvailable)
         }
 
+    @Test
+    fun `17_observeAuthorizedFolders emits authorized folders`() = runTest(testDispatcher) {
+        val folderUri = DocumentUri("content://provider/tree/work")
+        val docUri = DocumentUri("content://provider/tree/work/doc.pdf")
+        fakeGateway.putFileInFolder(folderUri, docUri, "doc.pdf")
+
+        repository.authorizeAndSyncFolder(folderUri)
+
+        repository.observeAuthorizedFolders().test {
+            val folders = awaitItem()
+            assertEquals(1, folders.size)
+            assertEquals(folderUri, folders.first().uri)
+            assertEquals("Docs", folders.first().displayName)
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun `18_removeAuthorizedFolder keeps indexed docs by default and never deletes originals`() =
+        runTest(testDispatcher) {
+            val folderUri = DocumentUri("content://provider/tree/keep")
+            val docUri = DocumentUri("content://provider/tree/keep/file.pdf")
+            fakeGateway.putFileInFolder(folderUri, docUri, "file.pdf")
+
+            repository.authorizeAndSyncFolder(folderUri)
+            val result = repository.removeAuthorizedFolder(folderUri, removeDocumentsFromLibrary = false)
+
+            assertTrue(result is StorageResult.Success)
+            assertTrue(fakeFolderDao.getAllFolders().isEmpty())
+            assertEquals(1, fakeDao.count())
+            assertTrue("Original file in storage must remain untouched", fakeGateway.exists(docUri))
+        }
+
+    @Test
+    fun `19_removeAuthorizedFolder removes linked entries when requested without deleting originals`() =
+        runTest(testDispatcher) {
+            val folderUri = DocumentUri("content://provider/tree/unlink")
+            val docUri = DocumentUri("content://provider/tree/unlink/file.pdf")
+            val singleUri = DocumentUri("content://provider/docs/single.pdf")
+            fakeGateway.putFileInFolder(folderUri, docUri, "file.pdf")
+            fakeGateway.putFile(singleUri, "single.pdf")
+
+            repository.authorizeAndSyncFolder(folderUri)
+            repository.importDocument(singleUri)
+
+            val result = repository.removeAuthorizedFolder(folderUri, removeDocumentsFromLibrary = true)
+
+            assertTrue(result is StorageResult.Success)
+            assertTrue(fakeFolderDao.getAllFolders().isEmpty())
+            assertEquals(1, fakeDao.count())
+            assertTrue(fakeDao.getByUri(singleUri.value) != null)
+            assertTrue(fakeDao.getByUri(docUri.value) == null)
+            assertTrue("Original file in storage must remain untouched", fakeGateway.exists(docUri))
+        }
+
+    @Test
+    fun `20_reauthorizing existing folder preserves addedAtEpochMs and marks missing files unavailable`() =
+        runTest(testDispatcher) {
+            val folderUri = DocumentUri("content://provider/tree/reauth")
+            val keptUri = DocumentUri("content://provider/tree/reauth/kept.pdf")
+            val deletedUri = DocumentUri("content://provider/tree/reauth/deleted.pdf")
+
+            fakeGateway.putFileInFolder(folderUri, keptUri, "kept.pdf")
+            fakeGateway.putFileInFolder(folderUri, deletedUri, "deleted.pdf")
+            repository.authorizeAndSyncFolder(folderUri)
+
+            val originalAddedAt = 1_650_000_000_000L
+            fakeFolderDao.upsert(
+                fakeFolderDao.getByUri(folderUri.value)!!.copy(addedAtEpochMs = originalAddedAt)
+            )
+            repository.setFavorite(deletedUri, true)
+            fakeGateway.deleteFileExternally(deletedUri)
+
+            val result = repository.authorizeAndSyncFolder(folderUri)
+            assertTrue(result is StorageResult.Success)
+
+            val updatedFolder = fakeFolderDao.getByUri(folderUri.value)!!
+            assertEquals(originalAddedAt, updatedFolder.addedAtEpochMs)
+            assertTrue(fakeDao.getByUri(keptUri.value)!!.isAvailable)
+            val missingRecord = fakeDao.getByUri(deletedUri.value)!!
+            assertFalse("Missing file must be marked unavailable on re-authorization", missingRecord.isAvailable)
+            assertTrue("Favorite flag must be preserved", missingRecord.isFavorite)
+        }
+
+    @Test
+    fun `21_prepareShare returns payload for accessible content uri`() = runTest(testDispatcher) {
+        val uri = DocumentUri("content://provider/docs/shareable.pdf")
+        fakeGateway.putFile(uri, "shareable.pdf")
+        repository.importDocument(uri)
+
+        val result = repository.prepareShare(uri)
+        assertTrue(result is StorageResult.Success)
+        val payload = (result as StorageResult.Success).data
+        assertEquals(uri, payload.uri)
+        assertEquals("shareable.pdf", payload.displayName)
+        assertEquals("application/pdf", payload.mimeType)
+    }
+
+    @Test
+    fun `22_prepareShare rejects non-content file uri safely`() = runTest(testDispatcher) {
+        val fileUri = DocumentUri("file:///storage/emulated/0/secret.pdf")
+        fakeGateway.putFile(fileUri, "secret.pdf")
+        repository.importDocument(fileUri, takePersistablePermission = false)
+
+        val result = repository.prepareShare(fileUri)
+        assertTrue(result is StorageResult.Failure)
+        assertEquals(StorageErrorCode.INVALID_URI, (result as StorageResult.Failure).error.code)
+    }
+
+    @Test
+    fun `23_prepareShare marks document unavailable when deleted or permission revoked`() =
+        runTest(testDispatcher) {
+            val deletedUri = DocumentUri("content://provider/docs/gone.pdf")
+            val revokedUri = DocumentUri("content://provider/docs/revoked_share.pdf")
+            fakeGateway.putFile(deletedUri, "gone.pdf")
+            fakeGateway.putFile(revokedUri, "revoked_share.pdf")
+
+            repository.importDocument(deletedUri)
+            repository.importDocument(revokedUri)
+
+            fakeGateway.deleteFileExternally(deletedUri)
+            fakeGateway.revokedUris.add(revokedUri)
+
+            val deletedResult = repository.prepareShare(deletedUri)
+            assertTrue(deletedResult is StorageResult.Failure)
+            assertEquals(StorageErrorCode.FILE_NOT_FOUND, (deletedResult as StorageResult.Failure).error.code)
+            assertFalse(fakeDao.getByUri(deletedUri.value)!!.isAvailable)
+
+            val revokedResult = repository.prepareShare(revokedUri)
+            assertTrue(revokedResult is StorageResult.Failure)
+            assertEquals(StorageErrorCode.PERMISSION_REVOKED, (revokedResult as StorageResult.Failure).error.code)
+            assertFalse(fakeDao.getByUri(revokedUri.value)!!.isAvailable)
+        }
+
     private class FakeRecentDocumentDao : RecentDocumentDao {
         private val items = MutableStateFlow<List<RecentDocumentEntity>>(emptyList())
 
@@ -446,12 +580,20 @@ class DocumentRepositoryTest {
         override suspend fun deleteByUri(uri: String) {
             items.value = items.value.filterNot { it.uri == uri }
         }
+
+        override suspend fun deleteBySourceFolder(sourceType: String, folderUri: String) {
+            items.value = items.value.filterNot {
+                it.sourceType == sourceType && it.sourceFolderUri == folderUri
+            }
+        }
     }
 
     private class FakeAuthorizedFolderDao : AuthorizedFolderDao {
         private val folders = MutableStateFlow<List<AuthorizedFolderEntity>>(emptyList())
 
         override fun observeFolders(): Flow<List<AuthorizedFolderEntity>> = folders
+        override suspend fun getByUri(uri: String): AuthorizedFolderEntity? =
+            folders.value.firstOrNull { it.uri == uri }
         override suspend fun getAllFolders(): List<AuthorizedFolderEntity> = folders.value
 
         override suspend fun upsert(folder: AuthorizedFolderEntity) {
