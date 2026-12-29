@@ -28,9 +28,9 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewModelScope
+import com.wathiq.pdfstudio.core.common.model.ManagedDocument
 import com.wathiq.pdfstudio.core.common.preferences.AppLanguage
-import com.wathiq.pdfstudio.core.database.dao.RecentDocumentDao
-import com.wathiq.pdfstudio.core.database.entity.RecentDocumentEntity
+import com.wathiq.pdfstudio.core.storage.repository.DocumentRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -39,10 +39,10 @@ import javax.inject.Inject
 
 @HiltViewModel
 class HomeViewModel @Inject constructor(
-    recentDocumentDao: RecentDocumentDao
+    documentRepository: DocumentRepository
 ) : ViewModel() {
-    val recentDocuments: StateFlow<List<RecentDocumentEntity>> =
-        recentDocumentDao.observeRecentDocuments()
+    val recentDocuments: StateFlow<List<ManagedDocument>> =
+        documentRepository.observeRecentDocuments()
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 }
 
