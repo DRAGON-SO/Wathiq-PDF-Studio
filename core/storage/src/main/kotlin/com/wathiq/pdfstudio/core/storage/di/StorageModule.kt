@@ -4,6 +4,8 @@ import com.wathiq.pdfstudio.core.common.preferences.DefaultDispatcherProvider
 import com.wathiq.pdfstudio.core.common.preferences.DispatcherProvider
 import com.wathiq.pdfstudio.core.storage.repository.DefaultDocumentRepository
 import com.wathiq.pdfstudio.core.storage.repository.DefaultOperationHistoryRepository
+import com.wathiq.pdfstudio.core.storage.preferences.DefaultUserPreferencesRepository
+import com.wathiq.pdfstudio.core.storage.preferences.UserPreferencesRepository
 import com.wathiq.pdfstudio.core.storage.repository.DocumentRepository
 import com.wathiq.pdfstudio.core.storage.repository.OperationHistoryRepository
 import com.wathiq.pdfstudio.core.storage.uri.SafStorageGateway
@@ -30,6 +32,12 @@ abstract class StorageModule {
     @Binds
     @Singleton
     abstract fun bindOperationHistoryRepository(impl: DefaultOperationHistoryRepository): OperationHistoryRepository
+
+    @Binds
+    @Singleton
+    abstract fun bindUserPreferencesRepository(
+        impl: DefaultUserPreferencesRepository
+    ): UserPreferencesRepository
 
     companion object {
         @Provides

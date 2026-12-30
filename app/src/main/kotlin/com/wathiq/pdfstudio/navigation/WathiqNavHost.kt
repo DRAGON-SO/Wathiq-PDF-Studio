@@ -47,7 +47,8 @@ fun WathiqNavHost(language: AppLanguage) {
         }
         composable(WathiqRoutes.SETTINGS) {
             SettingsScreen(
-                onNavigateBack = { navController.popBackStack() }
+                onNavigateBack = { navController.popBackStack() },
+                effectiveLanguage = language
             )
         }
     }

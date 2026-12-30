@@ -15,50 +15,31 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
-import androidx.lifecycle.ViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import androidx.lifecycle.viewModelScope
 import com.wathiq.pdfstudio.core.common.preferences.AppLanguage
 import com.wathiq.pdfstudio.core.common.preferences.ThemeMode
-import com.wathiq.pdfstudio.core.common.preferences.UserPreferences
-import com.wathiq.pdfstudio.core.storage.preferences.UserPreferencesRepository
-import dagger.hilt.android.lifecycle.HiltViewModel
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.launch
-import javax.inject.Inject
-
-@HiltViewModel
-class SettingsViewModel @Inject constructor(
-    private val repository: UserPreferencesRepository
-) : ViewModel() {
-    val preferences: StateFlow<UserPreferences> = repository.preferences
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), UserPreferences())
-
-    fun updateLanguage(language: AppLanguage) {
-        viewModelScope.launch { repository.setLanguage(language) }
-    }
-
-    fun updateThemeMode(themeMode: ThemeMode) {
-        viewModelScope.launch { repository.setThemeMode(themeMode) }
-    }
-}
+import com.wathiq.pdfstudio.core.common.preferences.UserPreferencesState
+import com.wathiq.pdfstudio.core.common.preferences.isArabic
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SettingsScreen(
     onNavigateBack: () -> Unit,
+    effectiveLanguage: AppLanguage,
     viewModel: SettingsViewModel = hiltViewModel()
 ) {
-    val prefs by viewModel.preferences.collectAsStateWithLifecycle()
-    val isArabic = prefs.language != AppLanguage.ENGLISH
+    val state by viewModel.preferences.collectAsStateWithLifecycle()
+    val error by viewModel.error.collectAsStateWithLifecycle()
+    // Texts follow the centrally resolved language; chip selection below still
+    // reflects the stored choice, so SYSTEM remains selected when chosen.
+    val isArabic = effectiveLanguage.isArabic
 
     Scaffold(
         topBar = {
@@ -82,54 +63,94 @@ fun SettingsScreen(
                 .padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            Text(
-                text = if (isArabic) "اللغة" else "Language",
-                style = MaterialTheme.typography.titleMedium
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilterChip(
-                    selected = prefs.language == AppLanguage.ARABIC,
-                    onClick = { viewModel.updateLanguage(AppLanguage.ARABIC) },
-                    label = { Text("العربية") }
-                )
-                FilterChip(
-                    selected = prefs.language == AppLanguage.ENGLISH,
-                    onClick = { viewModel.updateLanguage(AppLanguage.ENGLISH) },
-                    label = { Text("English") }
-                )
-                FilterChip(
-                    selected = prefs.language == AppLanguage.SYSTEM,
-                    onClick = { viewModel.updateLanguage(AppLanguage.SYSTEM) },
-                    label = { Text(if (isArabic) "النظام" else "System") }
-                )
+            error?.let { settingsError ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = when (settingsError) {
+                            SettingsError.LANGUAGE_SAVE_FAILED ->
+                                if (isArabic) "تعذّر حفظ اللغة" else "Could not save language"
+                            SettingsError.THEME_SAVE_FAILED ->
+                                if (isArabic) "تعذّر حفظ المظهر" else "Could not save theme"
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = viewModel::dismissError) {
+                        Text(if (isArabic) "إغلاق" else "Dismiss")
+                    }
+                }
             }
 
-            Text(
-                text = if (isArabic) "المظهر" else "Theme",
-                style = MaterialTheme.typography.titleMedium
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                FilterChip(
-                    selected = prefs.themeMode == ThemeMode.SYSTEM,
-                    onClick = { viewModel.updateThemeMode(ThemeMode.SYSTEM) },
-                    label = { Text(if (isArabic) "النظام" else "System") }
+            // Selection chips exist only for Loaded values, so defaults are
+            // never shown as the user's saved settings. A load failure
+            // stays visible here and is not dismissible or erased by a
+            // later successful save.
+            when (val current = state) {
+                UserPreferencesState.Loading -> Text(
+                    text = if (isArabic) "جارٍ تحميل الإعدادات…" else "Loading settings…",
+                    style = MaterialTheme.typography.bodyMedium
                 )
-                FilterChip(
-                    selected = prefs.themeMode == ThemeMode.LIGHT,
-                    onClick = { viewModel.updateThemeMode(ThemeMode.LIGHT) },
-                    label = { Text(if (isArabic) "فاتح" else "Light") }
+                UserPreferencesState.Error -> Text(
+                    text = if (isArabic) "تعذّر تحميل الإعدادات" else "Could not load settings",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.error
                 )
-                FilterChip(
-                    selected = prefs.themeMode == ThemeMode.DARK,
-                    onClick = { viewModel.updateThemeMode(ThemeMode.DARK) },
-                    label = { Text(if (isArabic) "داكن" else "Dark") }
-                )
+                is UserPreferencesState.Loaded -> {
+                    val prefs = current.preferences
+                    Text(
+                        text = if (isArabic) "اللغة" else "Language",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = prefs.language == AppLanguage.ARABIC,
+                            onClick = { viewModel.updateLanguage(AppLanguage.ARABIC) },
+                            label = { Text("العربية") }
+                        )
+                        FilterChip(
+                            selected = prefs.language == AppLanguage.ENGLISH,
+                            onClick = { viewModel.updateLanguage(AppLanguage.ENGLISH) },
+                            label = { Text("English") }
+                        )
+                        FilterChip(
+                            selected = prefs.language == AppLanguage.SYSTEM,
+                            onClick = { viewModel.updateLanguage(AppLanguage.SYSTEM) },
+                            label = { Text(if (isArabic) "النظام" else "System") }
+                        )
+                    }
+
+                    Text(
+                        text = if (isArabic) "المظهر" else "Theme",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilterChip(
+                            selected = prefs.themeMode == ThemeMode.SYSTEM,
+                            onClick = { viewModel.updateThemeMode(ThemeMode.SYSTEM) },
+                            label = { Text(if (isArabic) "النظام" else "System") }
+                        )
+                        FilterChip(
+                            selected = prefs.themeMode == ThemeMode.LIGHT,
+                            onClick = { viewModel.updateThemeMode(ThemeMode.LIGHT) },
+                            label = { Text(if (isArabic) "فاتح" else "Light") }
+                        )
+                        FilterChip(
+                            selected = prefs.themeMode == ThemeMode.DARK,
+                            onClick = { viewModel.updateThemeMode(ThemeMode.DARK) },
+                            label = { Text(if (isArabic) "داكن" else "Dark") }
+                        )
+                    }
+                }
             }
         }
     }
