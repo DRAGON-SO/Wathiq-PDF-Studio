@@ -126,20 +126,66 @@ interface AuthorizedFolderDao {
 @Dao
 interface OperationHistoryDao {
     /**
-     * Latest 100 entries matching the optional type/status filters
-     * (null means all), newest first. One unified query serves the
-     * unfiltered, single-filter and combined-filter cases.
+     * Entries matching the optional type/status filters (null means all),
+     * newest first. One unified query serves the unfiltered, single-filter
+     * and combined-filter cases. Plain browsing passes limit 100. Text
+     * search uses [getFilteredPage] instead, because the schema stores no
+     * file name to match in SQL.
      */
     @Query(
         "SELECT * FROM operation_history " +
             "WHERE (:operationType IS NULL OR operationType = :operationType) " +
             "AND (:status IS NULL OR status = :status) " +
-            "ORDER BY createdAtEpochMs DESC, id DESC LIMIT 100"
+            "ORDER BY createdAtEpochMs DESC, id DESC LIMIT :limit"
     )
     fun observeFiltered(
         operationType: String?,
-        status: String?
+        status: String?,
+        limit: Int
     ): Flow<List<OperationHistoryEntity>>
+
+    /**
+     * One keyset page of type/status matches, newest first, strictly
+     * after the ([afterCreatedAtEpochMs], [afterId]) cursor (null cursor
+     * means the first page). The cursor is the last row of the previous
+     * page in the same (createdAtEpochMs DESC, id DESC) order, so pages
+     * neither repeat nor skip rows, including rows sharing a timestamp.
+     * Used by text search, which stops paging once it has 100 name
+     * matches instead of loading every filtered row into memory.
+     */
+    @Query(
+        "SELECT * FROM operation_history " +
+            "WHERE (:operationType IS NULL OR operationType = :operationType) " +
+            "AND (:status IS NULL OR status = :status) " +
+            "AND (:afterCreatedAtEpochMs IS NULL " +
+            "OR createdAtEpochMs < :afterCreatedAtEpochMs " +
+            "OR (createdAtEpochMs = :afterCreatedAtEpochMs AND id < :afterId)) " +
+            "ORDER BY createdAtEpochMs DESC, id DESC LIMIT :pageSize"
+    )
+    suspend fun getFilteredPage(
+        operationType: String?,
+        status: String?,
+        afterCreatedAtEpochMs: Long?,
+        afterId: Long?,
+        pageSize: Int
+    ): List<OperationHistoryEntity>
+
+    /**
+     * Version signal for the filtered history: row count and newest id.
+     * It changes on every insert, delete and clear affecting the filter,
+     * so text search can restart its paged scan when the table changes
+     * without observing every row. History rows are never updated in
+     * place, so count/max-id covers every mutation the app performs.
+     */
+    @Query(
+        "SELECT COUNT(*) || ':' || COALESCE(MAX(id), 0) FROM operation_history " +
+            "WHERE (:operationType IS NULL OR operationType = :operationType) " +
+            "AND (:status IS NULL OR status = :status)"
+    )
+    fun observeFilteredVersion(
+        operationType: String?,
+        status: String?
+    ): Flow<String>
 
     @Query("SELECT * FROM operation_history WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): OperationHistoryEntity?

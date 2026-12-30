@@ -15,10 +15,12 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.HourglassEmpty
 import androidx.compose.material.icons.filled.RemoveCircle
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
@@ -27,6 +29,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -38,6 +41,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -81,6 +86,12 @@ fun OperationHistoryScreen(
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
+            OperationHistorySearchField(
+                query = filter.query,
+                isArabic = isArabic,
+                onQueryChange = viewModel::onSearchQueryChange,
+                onClearSearch = viewModel::clearSearch
+            )
             OperationHistoryFilterBar(
                 filter = filter,
                 isArabic = isArabic,
@@ -168,14 +179,32 @@ fun OperationHistoryScreen(
                     )
                     Text(
                         text = if (isArabic) {
-                            "لا توجد عمليات مطابقة للتصفية"
+                            "لا توجد عمليات مطابقة للبحث أو التصفية"
                         } else {
-                            "No operations match the filter"
+                            "No operations match the search or filter"
                         },
                         style = MaterialTheme.typography.titleMedium
                     )
-                    TextButton(onClick = viewModel::clearFilters) {
-                        Text(if (isArabic) "إلغاء التصفية" else "Clear filters")
+                    Text(
+                        text = if (isArabic) {
+                            "جرّب تغيير عبارة البحث أو نوع العملية أو حالتها."
+                        } else {
+                            "Try changing the search text, operation type, or status."
+                        },
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (filter.query.isNotEmpty()) {
+                            TextButton(onClick = viewModel::clearSearch) {
+                                Text(if (isArabic) "مسح البحث" else "Clear search")
+                            }
+                        }
+                        if (filter.hasTypeOrStatus) {
+                            TextButton(onClick = viewModel::clearFilters) {
+                                Text(if (isArabic) "إلغاء التصفية" else "Clear filters")
+                            }
+                        }
                     }
                 }
 
@@ -192,6 +221,46 @@ fun OperationHistoryScreen(
             }
         }
     }
+}
+
+@Composable
+private fun OperationHistorySearchField(
+    query: String,
+    isArabic: Boolean,
+    onQueryChange: (String) -> Unit,
+    onClearSearch: () -> Unit
+) {
+    OutlinedTextField(
+        value = query,
+        onValueChange = onQueryChange,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        singleLine = true,
+        label = { Text(if (isArabic) "البحث باسم الملف" else "Search by file name") },
+        placeholder = {
+            Text(if (isArabic) "اكتب جزءاً من اسم الملف" else "Type part of a file name")
+        },
+        leadingIcon = {
+            Icon(
+                imageVector = Icons.Filled.Search,
+                contentDescription = null
+            )
+        },
+        trailingIcon = if (query.isNotEmpty()) {
+            {
+                IconButton(onClick = onClearSearch) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = if (isArabic) "مسح البحث" else "Clear search"
+                    )
+                }
+            }
+        } else {
+            null
+        },
+        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search)
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -218,7 +287,7 @@ private fun OperationHistoryFilterBar(
                 text = if (isArabic) "نوع العملية" else "Operation type",
                 style = MaterialTheme.typography.labelLarge
             )
-            if (filter.isActive) {
+            if (filter.hasTypeOrStatus) {
                 TextButton(onClick = onClearFilters) {
                     Text(if (isArabic) "إلغاء التصفية" else "Clear filters")
                 }

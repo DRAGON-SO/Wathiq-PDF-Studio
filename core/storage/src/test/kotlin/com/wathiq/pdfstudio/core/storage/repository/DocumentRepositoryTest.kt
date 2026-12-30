@@ -878,7 +878,8 @@ class DocumentRepositoryTest {
 
         override fun observeHistory(
             operationType: OperationType?,
-            status: OperationStatus?
+            status: OperationStatus?,
+            searchQuery: String
         ): Flow<List<OperationHistoryEntry>> = entries.map { list ->
             list.filter {
                 (operationType == null || it.operationType == operationType) &&

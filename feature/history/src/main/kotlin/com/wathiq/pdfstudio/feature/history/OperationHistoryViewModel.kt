@@ -5,12 +5,13 @@ import androidx.lifecycle.viewModelScope
 import com.wathiq.pdfstudio.core.common.model.OperationHistoryEntry
 import com.wathiq.pdfstudio.core.common.model.OperationStatus
 import com.wathiq.pdfstudio.core.common.model.OperationType
+import com.wathiq.pdfstudio.core.common.model.extractOperationFileName
 import com.wathiq.pdfstudio.core.storage.repository.OperationHistoryRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
-import java.net.URLDecoder
 import javax.inject.Inject
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,15 +28,19 @@ data class OperationHistoryItem(
 )
 
 /**
- * Active history filter. A null dimension means "all" for that dimension.
- * Filtering is applied by the repository/DAO, so every combination
- * returns the latest 100 entries matching the active filter(s).
+ * Active history filter. A null type/status means "all" for that
+ * dimension and a blank [query] adds no text condition. Every condition
+ * is independent: clearing one leaves the others untouched. Filtering
+ * and search are applied by the repository/DAO, so every combination
+ * returns the latest 100 entries matching the active condition(s).
  */
 data class OperationHistoryFilter(
     val type: OperationType? = null,
-    val status: OperationStatus? = null
+    val status: OperationStatus? = null,
+    val query: String = ""
 ) {
-    val isActive: Boolean get() = type != null || status != null
+    val isActive: Boolean get() = type != null || status != null || query.isNotBlank()
+    val hasTypeOrStatus: Boolean get() = type != null || status != null
 }
 
 sealed interface OperationHistoryUiState {
@@ -80,13 +85,41 @@ class OperationHistoryViewModel @Inject constructor(
     val filter: StateFlow<OperationHistoryFilter> = _filter.asStateFlow()
 
     private var collectJob: Job? = null
+    private var searchJob: Job? = null
 
     init {
         observe()
     }
 
-    /** Restarts collection for the current filter after a failure. */
+    /** Restarts collection for the current search and filters after a failure. */
     fun retry() {
+        searchJob?.cancel()
+        _uiState.value = OperationHistoryUiState.Loading
+        observe()
+    }
+
+    /**
+     * Updates the search text immediately for the field, cancels any
+     * in-flight collection so stale results cannot appear, and only
+     * queries after a short debounce. Type/status filters are kept.
+     */
+    fun onSearchQueryChange(query: String) {
+        if (_filter.value.query == query) return
+        _filter.value = _filter.value.copy(query = query)
+        searchJob?.cancel()
+        collectJob?.cancel()
+        searchJob = viewModelScope.launch {
+            delay(SEARCH_DEBOUNCE_MS)
+            _uiState.value = OperationHistoryUiState.Loading
+            observe()
+        }
+    }
+
+    /** Clears only the search text, keeping type/status filters. */
+    fun clearSearch() {
+        if (_filter.value.query.isEmpty()) return
+        searchJob?.cancel()
+        _filter.value = _filter.value.copy(query = "")
         _uiState.value = OperationHistoryUiState.Loading
         observe()
     }
@@ -94,6 +127,7 @@ class OperationHistoryViewModel @Inject constructor(
     /** Selects a type filter, or null for all types. Keeps the status filter. */
     fun selectType(type: OperationType?) {
         if (_filter.value.type == type) return
+        searchJob?.cancel()
         _filter.value = _filter.value.copy(type = type)
         _uiState.value = OperationHistoryUiState.Loading
         observe()
@@ -102,15 +136,17 @@ class OperationHistoryViewModel @Inject constructor(
     /** Selects a status filter, or null for all statuses. Keeps the type filter. */
     fun selectStatus(status: OperationStatus?) {
         if (_filter.value.status == status) return
+        searchJob?.cancel()
         _filter.value = _filter.value.copy(status = status)
         _uiState.value = OperationHistoryUiState.Loading
         observe()
     }
 
-    /** Clears both dimensions and returns to showing all operations. */
+    /** Clears type and status only, keeping any search text. */
     fun clearFilters() {
-        if (!_filter.value.isActive) return
-        _filter.value = OperationHistoryFilter()
+        if (!_filter.value.hasTypeOrStatus) return
+        searchJob?.cancel()
+        _filter.value = _filter.value.copy(type = null, status = null)
         _uiState.value = OperationHistoryUiState.Loading
         observe()
     }
@@ -140,7 +176,15 @@ class OperationHistoryViewModel @Inject constructor(
     }
 
     private fun historyFlow(filter: OperationHistoryFilter) =
-        repository.observeHistory(operationType = filter.type, status = filter.status)
+        repository.observeHistory(
+            operationType = filter.type,
+            status = filter.status,
+            searchQuery = filter.query
+        )
+
+    companion object {
+        const val SEARCH_DEBOUNCE_MS = 350L
+    }
 }
 
 private fun OperationHistoryEntry.toItem(): OperationHistoryItem = OperationHistoryItem(
@@ -148,30 +192,8 @@ private fun OperationHistoryEntry.toItem(): OperationHistoryItem = OperationHist
     operationType = operationType,
     status = status,
     createdAtEpochMs = createdAtEpochMs,
-    displayName = extractDisplayName(outputUri) ?: extractDisplayName(sourceUri)
+    displayName = this.displayName
 )
 
-/**
- * Best-effort, safe display-name extraction from a stored URI.
- * SAF document URIs usually end with an encoded path such as
- * `primary%3ADownload%2Ffile.pdf`; anything that does not decode to a
- * plausible short name returns null and the screen shows a generic label.
- * Synthetic URIs (for example `wathiq://library/authorized_folders`)
- * deliberately yield null.
- */
-internal fun extractDisplayName(uri: String?): String? {
-    if (uri.isNullOrBlank()) return null
-    if (uri.startsWith("wathiq://")) return null
-    val decoded = try {
-        URLDecoder.decode(uri, "UTF-8")
-    } catch (t: Throwable) {
-        return null
-    }
-    val name = decoded
-        .substringAfterLast('/')
-        .substringAfterLast(':')
-        .trim()
-    if (name.isEmpty() || name.length > 255) return null
-    if (name.contains("://") || name.any { it.isISOControl() }) return null
-    return name
-}
+/** Delegates to the shared safe extraction in core:common. */
+internal fun extractDisplayName(uri: String?): String? = extractOperationFileName(uri)

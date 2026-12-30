@@ -10,7 +10,11 @@ import com.wathiq.pdfstudio.core.common.preferences.DispatcherProvider
 import com.wathiq.pdfstudio.core.database.dao.OperationHistoryDao
 import com.wathiq.pdfstudio.core.database.entity.OperationHistoryEntity
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
@@ -20,12 +24,19 @@ import javax.inject.Singleton
 interface OperationHistoryRepository {
     /**
      * Latest 100 entries matching the optional type/status filters
-     * (null means all), newest first. Read failures propagate to the
-     * collector; they are never converted to an empty list.
+     * (null means all) and the optional file-name [searchQuery], newest
+     * first. The query is trimmed; a blank query adds no text condition.
+     * Matching is a case-insensitive partial match against the entry's
+     * displayed name (safely extracted from the stored URIs, because the
+     * schema has no file-name column), so search never matches a name
+     * the user cannot see. All conditions apply before the 100-result
+     * limit. Read failures propagate to the collector; they are never
+     * converted to an empty list.
      */
     fun observeHistory(
         operationType: OperationType? = null,
-        status: OperationStatus? = null
+        status: OperationStatus? = null,
+        searchQuery: String = ""
     ): Flow<List<OperationHistoryEntry>>
 
     suspend fun recordOperation(
@@ -58,13 +69,79 @@ class DefaultOperationHistoryRepository @Inject constructor(
     private val dispatchers: DispatcherProvider
 ) : OperationHistoryRepository {
 
+    @OptIn(ExperimentalCoroutinesApi::class)
     override fun observeHistory(
         operationType: OperationType?,
-        status: OperationStatus?
-    ): Flow<List<OperationHistoryEntry>> =
-        operationHistoryDao.observeFiltered(operationType?.storageValue, status?.storageValue)
-            .map { entities -> entities.map { it.toDomain() } }
-            .flowOn(dispatchers.io)
+        status: OperationStatus?,
+        searchQuery: String
+    ): Flow<List<OperationHistoryEntry>> {
+        val normalizedQuery = searchQuery.trim()
+        if (normalizedQuery.isEmpty()) {
+            // Plain browsing: the DAO applies LIMIT 100 directly.
+            return operationHistoryDao.observeFiltered(
+                operationType?.storageValue,
+                status?.storageValue,
+                HISTORY_LIMIT
+            ).map { entities -> entities.map { it.toDomain() } }
+                .flowOn(dispatchers.io)
+        }
+        // Text search cannot run in SQL (no stored file name), so scan
+        // type/status matches in bounded keyset pages and stop as soon
+        // as 100 name matches are collected, instead of loading every
+        // filtered row into memory. The version flow is only an
+        // invalidation signal (count/newest-id of the filtered rows):
+        // when it changes, flatMapLatest cancels the previous scan and
+        // restarts paging from the newest row, so results never mix
+        // pages from before and after a table change. Room re-emits
+        // the signal on any table invalidation even when its value is
+        // unchanged (e.g. a write outside the active filters), so
+        // distinctUntilChanged drops those repeats instead of
+        // rescanning every page; a real insert/delete/clear of
+        // filtered rows always changes the value and still restarts.
+        return operationHistoryDao.observeFilteredVersion(
+            operationType?.storageValue,
+            status?.storageValue
+        ).distinctUntilChanged().flatMapLatest {
+            flow { emit(searchLatestMatches(operationType, status, normalizedQuery)) }
+        }.flowOn(dispatchers.io)
+    }
+
+    private suspend fun searchLatestMatches(
+        operationType: OperationType?,
+        status: OperationStatus?,
+        normalizedQuery: String
+    ): List<OperationHistoryEntry> {
+        val matches = ArrayList<OperationHistoryEntry>(HISTORY_LIMIT)
+        var afterCreatedAtEpochMs: Long? = null
+        var afterId: Long? = null
+        while (matches.size < HISTORY_LIMIT) {
+            val page = operationHistoryDao.getFilteredPage(
+                operationType = operationType?.storageValue,
+                status = status?.storageValue,
+                afterCreatedAtEpochMs = afterCreatedAtEpochMs,
+                afterId = afterId,
+                pageSize = SEARCH_PAGE_SIZE
+            )
+            if (page.isEmpty()) break
+            for (entity in page) {
+                val entry = entity.toDomain()
+                if (entry.displayName?.contains(normalizedQuery, ignoreCase = true) == true) {
+                    matches += entry
+                    if (matches.size == HISTORY_LIMIT) break
+                }
+            }
+            if (page.size < SEARCH_PAGE_SIZE) break
+            val last = page.last()
+            afterCreatedAtEpochMs = last.createdAtEpochMs
+            afterId = last.id
+        }
+        return matches
+    }
+
+    private companion object {
+        const val HISTORY_LIMIT = 100
+        const val SEARCH_PAGE_SIZE = 64
+    }
 
     override suspend fun recordOperation(
         operationType: OperationType,

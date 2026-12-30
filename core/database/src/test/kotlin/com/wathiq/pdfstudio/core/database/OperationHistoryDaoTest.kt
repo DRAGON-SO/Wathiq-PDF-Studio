@@ -169,12 +169,13 @@ class OperationHistoryDaoTest {
                 "SELECT * FROM operation_history " +
                     "WHERE (? IS NULL OR operationType = ?) " +
                     "AND (? IS NULL OR status = ?) " +
-                    "ORDER BY createdAtEpochMs DESC, id DESC LIMIT 100"
+                    "ORDER BY createdAtEpochMs DESC, id DESC LIMIT ?"
             ).use { ps ->
                 ps.setString(1, "IMPORT_DOCUMENT")
                 ps.setString(2, "IMPORT_DOCUMENT")
                 ps.setString(3, "FAILURE")
                 ps.setString(4, "FAILURE")
+                ps.setInt(5, 100)
                 ps.executeQuery().use { rs ->
                     while (rs.next()) {
                         rows.add(
@@ -202,9 +203,95 @@ class OperationHistoryDaoTest {
     }
 
     @Test
+    fun `keyset pages walk filtered rows once in newest first order`() {
+        DriverManager.getConnection("jdbc:sqlite::memory:").use { conn ->
+            conn.createStatement().use { stmt ->
+                stmt.execute(
+                    """
+                    CREATE TABLE operation_history (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        operationType TEXT NOT NULL,
+                        sourceUri TEXT NOT NULL,
+                        outputUri TEXT,
+                        status TEXT NOT NULL,
+                        createdAtEpochMs INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+            conn.prepareStatement(
+                "INSERT INTO operation_history (operationType, sourceUri, outputUri, status, createdAtEpochMs) VALUES (?, ?, ?, ?, ?)"
+            ).use { ps ->
+                // 150 matches sharing 3 timestamps, plus non-matches.
+                for (i in 1..150) {
+                    ps.setString(1, "SHARE_DOCUMENT")
+                    ps.setString(2, "content://docs/report_$i.pdf")
+                    ps.setString(3, null)
+                    ps.setString(4, "SUCCESS")
+                    ps.setLong(5, (i % 3) * 1000L)
+                    ps.executeUpdate()
+                }
+                for (i in 1..10) {
+                    ps.setString(1, "IMPORT_DOCUMENT")
+                    ps.setString(2, "content://docs/other_$i.pdf")
+                    ps.setString(3, null)
+                    ps.setString(4, "SUCCESS")
+                    ps.setLong(5, 9999L)
+                    ps.executeUpdate()
+                }
+            }
+            // Exact SQL contract of OperationHistoryDao.getFilteredPage.
+            val sql = "SELECT id, createdAtEpochMs FROM operation_history " +
+                "WHERE (? IS NULL OR operationType = ?) " +
+                "AND (? IS NULL OR status = ?) " +
+                "AND (? IS NULL OR createdAtEpochMs < ? " +
+                "OR (createdAtEpochMs = ? AND id < ?)) " +
+                "ORDER BY createdAtEpochMs DESC, id DESC LIMIT ?"
+            val seen = mutableListOf<Pair<Long, Long>>()
+            var afterCreated: Long? = null
+            var afterId: Long? = null
+            var pages = 0
+            while (true) {
+                val page = mutableListOf<Pair<Long, Long>>()
+                conn.prepareStatement(sql).use { ps ->
+                    ps.setString(1, "SHARE_DOCUMENT"); ps.setString(2, "SHARE_DOCUMENT")
+                    ps.setString(3, "SUCCESS"); ps.setString(4, "SUCCESS")
+                    if (afterCreated == null) {
+                        ps.setObject(5, null); ps.setObject(6, null)
+                        ps.setObject(7, null); ps.setObject(8, null)
+                    } else {
+                        ps.setLong(5, afterCreated!!); ps.setLong(6, afterCreated!!)
+                        ps.setLong(7, afterCreated!!); ps.setLong(8, afterId!!)
+                    }
+                    ps.setInt(9, 64)
+                    ps.executeQuery().use { rs ->
+                        while (rs.next()) page += rs.getLong(1) to rs.getLong(2)
+                    }
+                }
+                if (page.isEmpty()) break
+                pages++
+                seen += page
+                if (page.size < 64) break
+                afterId = page.last().first
+                afterCreated = page.last().second
+            }
+            assertEquals(3, pages)
+            assertEquals(150, seen.size)
+            assertEquals(150, seen.map { it.first }.distinct().size)
+            val expected = seen.sortedWith(
+                compareByDescending<Pair<Long, Long>> { it.second }
+                    .thenByDescending { it.first }
+            )
+            assertEquals(expected, seen)
+        }
+    }
+
+    @Test
     fun `operation history dao exposes required methods and room schema v2 remains unchanged`() {
         val methods = OperationHistoryDao::class.java.methods.map { it.name }.toSet()
         assertTrue(methods.contains("observeFiltered"))
+        assertTrue(methods.contains("getFilteredPage"))
+        assertTrue(methods.contains("observeFilteredVersion"))
         assertTrue(methods.contains("getById"))
         assertTrue(methods.contains("count"))
         assertTrue(methods.contains("insert"))
