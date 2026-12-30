@@ -38,4 +38,9 @@ dependencies {
     implementation(libs.androidx.hilt.navigation.compose)
     implementation(libs.hilt.android)
     ksp(libs.hilt.compiler)
+
+    // Already in the version catalog; needed only to run SettingsViewModel
+    // unit tests (JUnit runner + test dispatchers). No new catalog entries.
+    testImplementation(libs.junit)
+    testImplementation(libs.kotlinx.coroutines.test)
 }

@@ -56,6 +56,7 @@ dependencies {
     implementation(project(":feature:reader"))
     implementation(project(":feature:organizer"))
     implementation(project(":feature:settings"))
+    implementation(project(":feature:history"))
 
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.appcompat)

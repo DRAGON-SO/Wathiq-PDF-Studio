@@ -9,42 +9,69 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.wathiq.pdfstudio.core.common.preferences.AppLanguage
 import com.wathiq.pdfstudio.core.common.preferences.ThemeMode
 import com.wathiq.pdfstudio.core.common.preferences.UserPreferences
+import com.wathiq.pdfstudio.core.common.preferences.UserPreferencesState
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 import javax.inject.Singleton
 
 private val Context.wathiqDataStore: DataStore<Preferences> by preferencesDataStore(name = "wathiq_prefs")
 
+/**
+ * Contract used by MainActivity and SettingsViewModel. Extracted only so the
+ * ViewModel can be unit-tested with a fake; storage keys and behaviour are
+ * unchanged from the previous concrete class.
+ *
+ * [preferences] emits [UserPreferencesState.Loaded] for every stored value
+ * and [UserPreferencesState.Error] if DataStore cannot be read, so every
+ * collector (MainActivity included) gets a clear failure result centrally
+ * instead of a crash or silently substituted defaults. Collectors supply
+ * [UserPreferencesState.Loading] as their initial value.
+ */
+interface UserPreferencesRepository {
+    val preferences: Flow<UserPreferencesState>
+    suspend fun setLanguage(language: AppLanguage)
+    suspend fun setThemeMode(themeMode: ThemeMode)
+}
+
 @Singleton
-class UserPreferencesRepository @Inject constructor(
+class DefaultUserPreferencesRepository @Inject constructor(
     @ApplicationContext private val context: Context
-) {
+) : UserPreferencesRepository {
     private object Keys {
         val LANGUAGE = stringPreferencesKey("app_language")
         val THEME_MODE = stringPreferencesKey("theme_mode")
     }
 
-    val preferences: Flow<UserPreferences> = context.wathiqDataStore.data.map { prefs ->
-        val language = prefs[Keys.LANGUAGE]?.let { tag ->
-            AppLanguage.entries.firstOrNull { it.tag == tag }
-        } ?: AppLanguage.ARABIC
+    override val preferences: Flow<UserPreferencesState> = context.wathiqDataStore.data
+        .map<Preferences, UserPreferencesState> { prefs ->
+            val language = prefs[Keys.LANGUAGE]?.let { tag ->
+                AppLanguage.entries.firstOrNull { it.tag == tag }
+            } ?: AppLanguage.ARABIC
 
-        val themeMode = prefs[Keys.THEME_MODE]?.let { name ->
-            ThemeMode.entries.firstOrNull { it.name == name }
-        } ?: ThemeMode.SYSTEM
+            val themeMode = prefs[Keys.THEME_MODE]?.let { name ->
+                ThemeMode.entries.firstOrNull { it.name == name }
+            } ?: ThemeMode.SYSTEM
 
-        UserPreferences(language = language, themeMode = themeMode)
-    }
+            UserPreferencesState.Loaded(
+                UserPreferences(language = language, themeMode = themeMode)
+            )
+        }
+        .catch { throwable ->
+            if (throwable is CancellationException) throw throwable
+            emit(UserPreferencesState.Error)
+        }
 
-    suspend fun setLanguage(language: AppLanguage) {
+    override suspend fun setLanguage(language: AppLanguage) {
         context.wathiqDataStore.edit { prefs ->
             prefs[Keys.LANGUAGE] = language.tag
         }
     }
 
-    suspend fun setThemeMode(themeMode: ThemeMode) {
+    override suspend fun setThemeMode(themeMode: ThemeMode) {
         context.wathiqDataStore.edit { prefs ->
             prefs[Keys.THEME_MODE] = themeMode.name
         }

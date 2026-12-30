@@ -15,6 +15,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
 import com.wathiq.pdfstudio.core.common.preferences.AppLanguage
 import com.wathiq.pdfstudio.core.common.preferences.ThemeMode
+import com.wathiq.pdfstudio.core.common.preferences.isDark
 
 private val WathiqLightColors = lightColorScheme(
     primary = Color(0xFF0B57D0),
@@ -49,11 +50,7 @@ fun WathiqTheme(
     dynamicColor: Boolean = true,
     content: @Composable () -> Unit
 ) {
-    val isDark = when (themeMode) {
-        ThemeMode.SYSTEM -> isSystemInDarkTheme()
-        ThemeMode.LIGHT -> false
-        ThemeMode.DARK -> true
-    }
+    val isDark = themeMode.isDark(isSystemInDarkTheme())
 
     val context = LocalContext.current
     val colorScheme = when {
@@ -67,6 +64,8 @@ fun WathiqTheme(
     val layoutDirection = when (language) {
         AppLanguage.ARABIC -> LayoutDirection.Rtl
         AppLanguage.ENGLISH -> LayoutDirection.Ltr
+        // Callers pass the centrally resolved language; this branch only
+        // preserves the previous fallback if SYSTEM is passed directly.
         AppLanguage.SYSTEM -> LocalLayoutDirection.current
     }
 

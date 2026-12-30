@@ -8,9 +8,24 @@ data class RecentDocumentEntity(
     @PrimaryKey val uri: String,
     val displayName: String,
     val sizeBytes: Long,
-    val pageCount: Int,
-    val lastOpenedAtEpochMs: Long,
-    val isFavorite: Boolean = false
+    val pageCount: Int = 0,
+    val lastOpenedAtEpochMs: Long = 0L,
+    val isFavorite: Boolean = false,
+    val id: String = "",
+    val mimeType: String = "application/pdf",
+    val addedAtEpochMs: Long = 0L,
+    val lastModifiedEpochMs: Long = 0L,
+    val isAvailable: Boolean = true,
+    val sourceType: String = "SINGLE_FILE",
+    val sourceFolderUri: String? = null
+)
+
+@Entity(tableName = "authorized_folders")
+data class AuthorizedFolderEntity(
+    @PrimaryKey val uri: String,
+    val displayName: String,
+    val addedAtEpochMs: Long,
+    val lastSyncedAtEpochMs: Long
 )
 
 @Entity(tableName = "operation_history")
