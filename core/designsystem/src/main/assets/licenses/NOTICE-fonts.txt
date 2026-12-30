@@ -1,0 +1,38 @@
+Bundled fonts — third-party notices index
+فهرس إشعارات الخطوط المدمجة في التطبيق
+================================================================
+
+This index links each font bundled with Wathiq PDF Studio to the font
+files shipped in the app and to the full licence text shipped alongside
+it in this same `assets/licenses/` directory. The licence files below
+are the authoritative texts; this index only points to them.
+
+1. Roboto
+   ------------------------------------------------------------------
+   Copyright 2011 The Roboto Project Authors
+   (https://github.com/googlefonts/roboto-classic)
+
+   Font files shipped in the app (core/designsystem, res/font):
+     - roboto_regular.ttf    (Regular)
+     - roboto_medium.ttf     (Medium)
+     - roboto_semibold.ttf   (SemiBold)
+     - roboto_bold.ttf       (Bold)
+
+   Licence: SIL Open Font License, Version 1.1
+   Full licence text shipped in the app:
+     assets/licenses/roboto-ofl-1.1.txt
+
+2. Noto Sans Arabic
+   ------------------------------------------------------------------
+   Copyright 2022 The Noto Project Authors
+   (https://github.com/notofonts/arabic)
+
+   Font files shipped in the app (core/designsystem, res/font):
+     - noto_sans_arabic_regular.ttf    (Regular)
+     - noto_sans_arabic_medium.ttf     (Medium)
+     - noto_sans_arabic_semibold.ttf   (SemiBold)
+     - noto_sans_arabic_bold.ttf       (Bold)
+
+   Licence: SIL Open Font License, Version 1.1
+   Full licence text shipped in the app:
+     assets/licenses/noto-sans-arabic-ofl-1.1.txt

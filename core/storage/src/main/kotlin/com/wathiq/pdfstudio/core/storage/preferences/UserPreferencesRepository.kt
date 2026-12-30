@@ -4,9 +4,13 @@ import android.content.Context
 import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.wathiq.pdfstudio.core.common.preferences.AppLanguage
+import com.wathiq.pdfstudio.core.common.preferences.PAGE_BRIGHTNESS_DEFAULT
+import com.wathiq.pdfstudio.core.common.preferences.PageAppearanceMode
+import com.wathiq.pdfstudio.core.common.preferences.sanitizePageBrightness
 import com.wathiq.pdfstudio.core.common.preferences.ThemeMode
 import com.wathiq.pdfstudio.core.common.preferences.UserPreferences
 import com.wathiq.pdfstudio.core.common.preferences.UserPreferencesState
@@ -35,6 +39,8 @@ interface UserPreferencesRepository {
     val preferences: Flow<UserPreferencesState>
     suspend fun setLanguage(language: AppLanguage)
     suspend fun setThemeMode(themeMode: ThemeMode)
+    suspend fun setPageAppearanceMode(mode: PageAppearanceMode)
+    suspend fun setPageBrightness(brightness: Float)
 }
 
 @Singleton
@@ -44,6 +50,8 @@ class DefaultUserPreferencesRepository @Inject constructor(
     private object Keys {
         val LANGUAGE = stringPreferencesKey("app_language")
         val THEME_MODE = stringPreferencesKey("theme_mode")
+        val PAGE_APPEARANCE_MODE = stringPreferencesKey("page_appearance_mode")
+        val PAGE_BRIGHTNESS = floatPreferencesKey("page_brightness")
     }
 
     override val preferences: Flow<UserPreferencesState> = context.wathiqDataStore.data
@@ -56,8 +64,21 @@ class DefaultUserPreferencesRepository @Inject constructor(
                 ThemeMode.entries.firstOrNull { it.name == name }
             } ?: ThemeMode.SYSTEM
 
+            val pageAppearanceMode = prefs[Keys.PAGE_APPEARANCE_MODE]?.let { name ->
+                PageAppearanceMode.entries.firstOrNull { it.name == name }
+            } ?: PageAppearanceMode.ORIGINAL
+
+            val pageBrightness = sanitizePageBrightness(
+                prefs[Keys.PAGE_BRIGHTNESS] ?: PAGE_BRIGHTNESS_DEFAULT
+            )
+
             UserPreferencesState.Loaded(
-                UserPreferences(language = language, themeMode = themeMode)
+                UserPreferences(
+                    language = language,
+                    themeMode = themeMode,
+                    pageAppearanceMode = pageAppearanceMode,
+                    pageBrightness = pageBrightness
+                )
             )
         }
         .catch { throwable ->
@@ -74,6 +95,18 @@ class DefaultUserPreferencesRepository @Inject constructor(
     override suspend fun setThemeMode(themeMode: ThemeMode) {
         context.wathiqDataStore.edit { prefs ->
             prefs[Keys.THEME_MODE] = themeMode.name
+        }
+    }
+
+    override suspend fun setPageAppearanceMode(mode: PageAppearanceMode) {
+        context.wathiqDataStore.edit { prefs ->
+            prefs[Keys.PAGE_APPEARANCE_MODE] = mode.name
+        }
+    }
+
+    override suspend fun setPageBrightness(brightness: Float) {
+        context.wathiqDataStore.edit { prefs ->
+            prefs[Keys.PAGE_BRIGHTNESS] = sanitizePageBrightness(brightness)
         }
     }
 }

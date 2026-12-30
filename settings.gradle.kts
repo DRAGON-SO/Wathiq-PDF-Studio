@@ -17,6 +17,17 @@ dependencyResolutionManagement {
     repositories {
         google()
         mavenCentral()
+        // JitPack serves only the Tesseract4Android OCR engine. The
+        // content filter restricts it to the cz.adaptech group tree
+        // (cz.adaptech and cz.adaptech.tesseract4android, where the
+        // actual AAR lives) so no other dependency can resolve from
+        // JitPack.
+        maven {
+            url = uri("https://jitpack.io")
+            content {
+                includeGroupByRegex("cz\\.adaptech(\\..*)?")
+            }
+        }
     }
 }
 
@@ -28,6 +39,7 @@ include(":core:designsystem")
 include(":core:database")
 include(":core:storage")
 include(":core:pdf-engine")
+include(":core:pdfium-android")
 include(":core:security")
 include(":feature:home")
 include(":feature:reader")

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  androidTest-only manifest: declares the test DocumentsProvider so the
+  device tests can open a document through a content:// SAF-style URI.
+  This provider exists only in the test APK and never ships in the library.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <application>
+        <provider
+            android:name="com.wathiq.pdfstudio.core.pdfium.TestDocumentsProvider"
+            android:authorities="com.wathiq.pdfstudio.core.pdfium.test.documents"
+            android:exported="true"
+            android:grantUriPermissions="true"
+            android:permission="android.permission.MANAGE_DOCUMENTS">
+            <intent-filter>
+                <action android:name="android.content.action.DOCUMENTS_PROVIDER" />
+            </intent-filter>
+        </provider>
+    </application>
+
+</manifest>

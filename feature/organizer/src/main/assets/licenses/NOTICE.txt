@@ -1,0 +1,26 @@
+Third-party components bundled with the OCR / translate tools
+==============================================================
+
+Tesseract4Android 4.9.0 (OCR engine binding, includes Tesseract OCR
+and Leptonica native libraries)
+  Source: https://github.com/adaptech-cz/Tesseract4Android
+          (via JitPack: cz.adaptech.tesseract4android:tesseract4android:4.9.0)
+  Licence: Apache License 2.0 — see Tesseract4Android-LICENSE.txt
+
+Arabic language data: assets/tessdata/ara.traineddata
+  Source: https://github.com/tesseract-ocr/tessdata_best (ara.traineddata)
+  Licence: Apache License 2.0 — see tessdata_best-LICENSE.txt
+
+English language data: assets/tessdata/eng.traineddata
+  Source: https://github.com/tesseract-ocr/tessdata_fast (eng.traineddata)
+  Licence: Apache License 2.0 — see tessdata_fast-LICENSE.txt
+
+Font: assets/fonts/NotoNaskhArabic-Regular.ttf
+  Noto Naskh Arabic Regular, from Google Fonts
+  (https://fonts.google.com/noto/specimen/Noto+Naskh+Arabic)
+  Licence: SIL Open Font License 1.1 — see NotoNaskhArabic-OFL.txt
+
+ML Kit Translate (com.google.mlkit:translate:17.0.3) is a Google
+library distributed under the ML Kit Terms of Service
+(https://developers.google.com/ml-kit/terms); it is not bundled as an
+asset and no licence text is reproduced here.

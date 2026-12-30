@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Navy gradient sampled from the source artwork (top-left #173E77, centre #172D60, bottom-right #121946). -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android"
+    android:shape="rectangle">
+    <gradient
+        android:angle="315"
+        android:centerColor="#172D60"
+        android:endColor="#121946"
+        android:startColor="#173E77"
+        android:type="linear" />
+</shape>

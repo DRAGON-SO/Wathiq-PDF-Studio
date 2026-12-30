@@ -1,3 +1,7 @@
 <resources>
     <string name="app_name">وَثيق PDF ستوديو</string>
+    <string name="nav_home">الرئيسية</string>
+    <string name="nav_reader">القارئ</string>
+    <string name="nav_history">السجل</string>
+    <string name="nav_settings">الإعدادات</string>
 </resources>

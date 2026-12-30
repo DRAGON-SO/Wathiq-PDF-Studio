@@ -18,6 +18,18 @@ android {
         versionName = "0.1.0-phase2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+        ndk {
+            // 64-bit only: every shipped native engine (PDFium,
+            // Tesseract, ML Kit Translate) carries a 16KB-page-aligned
+            // (ELF LOAD align 0x4000) arm64-v8a/x86_64 build, while the
+            // 32-bit armeabi-v7a/x86 copies add ~51.5 MiB of uncompressed
+            // .so to a universal APK for devices/emulators this app no
+            // longer targets. x86_64 is kept for emulators/Chromebooks.
+            // Library modules still build all four ABIs; this filter
+            // only limits what the app packages.
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
     }
 
     buildTypes {
