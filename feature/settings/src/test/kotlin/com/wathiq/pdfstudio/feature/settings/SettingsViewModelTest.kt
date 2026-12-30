@@ -2,6 +2,7 @@ package com.wathiq.pdfstudio.feature.settings
 
 import com.wathiq.pdfstudio.core.common.preferences.AppLanguage
 import com.wathiq.pdfstudio.core.common.preferences.ThemeMode
+import com.wathiq.pdfstudio.core.common.preferences.PageAppearanceMode
 import com.wathiq.pdfstudio.core.common.preferences.UserPreferences
 import com.wathiq.pdfstudio.core.common.preferences.UserPreferencesState
 import com.wathiq.pdfstudio.core.storage.preferences.UserPreferencesRepository
@@ -56,6 +57,14 @@ class SettingsViewModelTest {
         override suspend fun setThemeMode(themeMode: ThemeMode) {
             if (failThemeSave) throw IllegalStateException("save failed")
             state.value = state.value.copy(themeMode = themeMode)
+        }
+
+        override suspend fun setPageAppearanceMode(mode: PageAppearanceMode) {
+            state.value = state.value.copy(pageAppearanceMode = mode)
+        }
+
+        override suspend fun setPageBrightness(brightness: Float) {
+            state.value = state.value.copy(pageBrightness = brightness)
         }
     }
 
@@ -145,6 +154,8 @@ class SettingsViewModelTest {
                     flow { throw IllegalStateException("datastore corrupted") }
                 override suspend fun setLanguage(language: AppLanguage) = Unit
                 override suspend fun setThemeMode(themeMode: ThemeMode) = Unit
+                override suspend fun setPageAppearanceMode(mode: PageAppearanceMode) = Unit
+                override suspend fun setPageBrightness(brightness: Float) = Unit
             }
             val viewModel = SettingsViewModel(repository)
             collectPreferences(viewModel)
@@ -163,6 +174,8 @@ class SettingsViewModelTest {
                 flow { emit(UserPreferencesState.Error) }
             override suspend fun setLanguage(language: AppLanguage) = Unit
             override suspend fun setThemeMode(themeMode: ThemeMode) = Unit
+            override suspend fun setPageAppearanceMode(mode: PageAppearanceMode) = Unit
+            override suspend fun setPageBrightness(brightness: Float) = Unit
         }
         val viewModel = SettingsViewModel(repository)
         collectPreferences(viewModel)

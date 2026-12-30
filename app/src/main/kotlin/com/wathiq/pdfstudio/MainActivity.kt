@@ -3,10 +3,12 @@ package com.wathiq.pdfstudio
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -35,7 +37,13 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge()
+        // Every screen's top bar is the fixed navy brand bar in both
+        // themes, so status-bar icons must always be light; the default
+        // auto style would use dark icons (and a light scrim) whenever
+        // the system is in light mode, unreadable on navy.
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+        )
         setContent {
             // The repository converts DataStore read failures to Error
             // centrally, so this collector cannot crash on a corrupted
@@ -67,7 +75,12 @@ class MainActivity : ComponentActivity() {
                     WathiqTheme(themeMode = ThemeMode.SYSTEM, language = deviceLanguage) {
                         Surface(modifier = Modifier.fillMaxSize()) {
                             Box(
-                                modifier = Modifier.fillMaxSize().padding(24.dp),
+                                // Edge-to-edge: keep the message clear of the
+                                // status/navigation bars and display cutouts.
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .safeDrawingPadding()
+                                    .padding(24.dp),
                                 contentAlignment = Alignment.Center
                             ) {
                                 Text(

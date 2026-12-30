@@ -34,6 +34,8 @@ dependencies {
     implementation(project(":core:storage"))
 
     implementation(libs.androidx.lifecycle.runtime.compose)
+    // BackHandler: system back from a licence text returns to the list.
+    implementation(libs.androidx.activity.compose)
     implementation(libs.androidx.lifecycle.viewmodel.compose)
     implementation(libs.androidx.hilt.navigation.compose)
     implementation(libs.hilt.android)

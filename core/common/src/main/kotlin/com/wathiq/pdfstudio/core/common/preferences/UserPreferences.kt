@@ -16,6 +16,30 @@ enum class ThemeMode {
 }
 
 /**
+ * How rendered PDF pages themselves are tinted in the reader. This is a
+ * display-time page treatment only: it never modifies the document file
+ * and is independent of the app [ThemeMode].
+ */
+enum class PageAppearanceMode {
+    ORIGINAL,
+    NIGHT,
+    SEPIA
+}
+
+/** Allowed range for the reader page-brightness preference. */
+const val PAGE_BRIGHTNESS_MIN = 0.5f
+const val PAGE_BRIGHTNESS_MAX = 1.15f
+const val PAGE_BRIGHTNESS_DEFAULT = 1f
+
+/** Clamps a stored/user brightness value; non-finite values fall back to 1. */
+fun sanitizePageBrightness(value: Float): Float =
+    if (value.isFinite()) {
+        value.coerceIn(PAGE_BRIGHTNESS_MIN, PAGE_BRIGHTNESS_MAX)
+    } else {
+        PAGE_BRIGHTNESS_DEFAULT
+    }
+
+/**
  * Resolves the language actually used for texts, layout direction and formatting.
  * The stored choice itself is never rewritten: [AppLanguage.SYSTEM] stays stored
  * and selected in Settings, while this returns only ARABIC or ENGLISH.
@@ -48,7 +72,9 @@ fun ThemeMode.isDark(systemInDarkTheme: Boolean): Boolean = when (this) {
 
 data class UserPreferences(
     val language: AppLanguage = AppLanguage.ARABIC,
-    val themeMode: ThemeMode = ThemeMode.SYSTEM
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val pageAppearanceMode: PageAppearanceMode = PageAppearanceMode.ORIGINAL,
+    val pageBrightness: Float = PAGE_BRIGHTNESS_DEFAULT
 )
 
 /**

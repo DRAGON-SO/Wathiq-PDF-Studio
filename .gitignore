@@ -89,3 +89,9 @@ test_documents/
 
 # OCR traineddata if downloaded locally (large binaries)
 *.traineddata
+# Bundled OCR language data required to build/run Wathiq 1.0 offline
+!feature/organizer/src/main/assets/tessdata/ara.traineddata
+!feature/organizer/src/main/assets/tessdata/eng.traineddata
+
+# Kotlin daemon / incremental compile state
+.kotlin/
