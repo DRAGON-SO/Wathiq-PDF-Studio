@@ -75,23 +75,52 @@ class OperationHistoryRepositoryTest {
     }
 
     @Test
-    fun `observeHistoryByType and observeHistoryByStatus filter correctly`() = runTest(testDispatcher) {
+    fun `observeHistory filters by type status and both combined`() = runTest(testDispatcher) {
         repository.recordOperation(OperationType.IMPORT_DOCUMENT, "content://docs/1.pdf", status = OperationStatus.SUCCESS, createdAtEpochMs = 1L)
         repository.recordOperation(OperationType.SHARE_DOCUMENT, "content://docs/1.pdf", status = OperationStatus.FAILURE, createdAtEpochMs = 2L)
         repository.recordOperation(OperationType.IMPORT_DOCUMENT, "content://docs/2.pdf", status = OperationStatus.FAILURE, createdAtEpochMs = 3L)
 
-        repository.observeHistoryByType(OperationType.IMPORT_DOCUMENT).test {
+        repository.observeHistory(operationType = OperationType.IMPORT_DOCUMENT).test {
             val imports = awaitItem()
             assertEquals(2, imports.size)
             assertTrue(imports.all { it.operationType == OperationType.IMPORT_DOCUMENT })
             cancelAndIgnoreRemainingEvents()
         }
 
-        repository.observeHistoryByStatus(OperationStatus.FAILURE).test {
+        repository.observeHistory(status = OperationStatus.FAILURE).test {
             val failures = awaitItem()
             assertEquals(2, failures.size)
             assertTrue(failures.all { it.status == OperationStatus.FAILURE })
             cancelAndIgnoreRemainingEvents()
+        }
+
+        repository.observeHistory(
+            operationType = OperationType.IMPORT_DOCUMENT,
+            status = OperationStatus.FAILURE
+        ).test {
+            val combined = awaitItem()
+            assertEquals(1, combined.size)
+            assertEquals(OperationType.IMPORT_DOCUMENT, combined.single().operationType)
+            assertEquals(OperationStatus.FAILURE, combined.single().status)
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun `read errors propagate instead of becoming empty lists`() = runTest(testDispatcher) {
+        fakeDao.throwOnRead = true
+
+        repository.observeHistory(operationType = OperationType.IMPORT_DOCUMENT).test {
+            assertTrue(awaitError() is IllegalStateException)
+        }
+        repository.observeHistory(status = OperationStatus.FAILURE).test {
+            assertTrue(awaitError() is IllegalStateException)
+        }
+        repository.observeHistory(
+            operationType = OperationType.IMPORT_DOCUMENT,
+            status = OperationStatus.FAILURE
+        ).test {
+            assertTrue(awaitError() is IllegalStateException)
         }
     }
 
@@ -186,22 +215,21 @@ class OperationHistoryRepositoryTest {
         private val entries = MutableStateFlow<List<OperationHistoryEntity>>(emptyList())
         private var nextId = 1L
         var throwOnWrite: Boolean = false
+        var throwOnRead: Boolean = false
 
-        override fun observeHistory(): Flow<List<OperationHistoryEntity>> =
-            entries.map { list -> list.sortedByDescending { it.createdAtEpochMs }.take(100) }
-
-        override fun observeByType(operationType: String): Flow<List<OperationHistoryEntity>> =
+        override fun observeFiltered(
+            operationType: String?,
+            status: String?
+        ): Flow<List<OperationHistoryEntity>> =
             entries.map { list ->
-                list.filter { it.operationType == operationType }
-                    .sortedByDescending { it.createdAtEpochMs }
-                    .take(100)
-            }
-
-        override fun observeByStatus(status: String): Flow<List<OperationHistoryEntity>> =
-            entries.map { list ->
-                list.filter { it.status == status }
-                    .sortedByDescending { it.createdAtEpochMs }
-                    .take(100)
+                if (throwOnRead) error("Simulated DB read error")
+                list.filter {
+                    (operationType == null || it.operationType == operationType) &&
+                        (status == null || it.status == status)
+                }.sortedWith(
+                    compareByDescending<OperationHistoryEntity> { it.createdAtEpochMs }
+                        .thenByDescending { it.id }
+                ).take(100)
             }
 
         override suspend fun getById(id: Long): OperationHistoryEntity? =

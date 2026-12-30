@@ -125,14 +125,21 @@ interface AuthorizedFolderDao {
 
 @Dao
 interface OperationHistoryDao {
-    @Query("SELECT * FROM operation_history ORDER BY createdAtEpochMs DESC LIMIT 100")
-    fun observeHistory(): Flow<List<OperationHistoryEntity>>
-
-    @Query("SELECT * FROM operation_history WHERE operationType = :operationType ORDER BY createdAtEpochMs DESC LIMIT 100")
-    fun observeByType(operationType: String): Flow<List<OperationHistoryEntity>>
-
-    @Query("SELECT * FROM operation_history WHERE status = :status ORDER BY createdAtEpochMs DESC LIMIT 100")
-    fun observeByStatus(status: String): Flow<List<OperationHistoryEntity>>
+    /**
+     * Latest 100 entries matching the optional type/status filters
+     * (null means all), newest first. One unified query serves the
+     * unfiltered, single-filter and combined-filter cases.
+     */
+    @Query(
+        "SELECT * FROM operation_history " +
+            "WHERE (:operationType IS NULL OR operationType = :operationType) " +
+            "AND (:status IS NULL OR status = :status) " +
+            "ORDER BY createdAtEpochMs DESC, id DESC LIMIT 100"
+    )
+    fun observeFiltered(
+        operationType: String?,
+        status: String?
+    ): Flow<List<OperationHistoryEntity>>
 
     @Query("SELECT * FROM operation_history WHERE id = :id LIMIT 1")
     suspend fun getById(id: Long): OperationHistoryEntity?

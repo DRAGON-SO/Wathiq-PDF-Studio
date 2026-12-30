@@ -26,12 +26,47 @@ data class OperationHistoryItem(
     val displayName: String?
 )
 
+/**
+ * Active history filter. A null dimension means "all" for that dimension.
+ * Filtering is applied by the repository/DAO, so every combination
+ * returns the latest 100 entries matching the active filter(s).
+ */
+data class OperationHistoryFilter(
+    val type: OperationType? = null,
+    val status: OperationStatus? = null
+) {
+    val isActive: Boolean get() = type != null || status != null
+}
+
 sealed interface OperationHistoryUiState {
     data object Loading : OperationHistoryUiState
+    /** No operations recorded at all (no filter active). */
     data object Empty : OperationHistoryUiState
+    /** A filter is active but nothing matches it; distinct from [Empty] and [Error]. */
+    data object NoResults : OperationHistoryUiState
     data class Content(val items: List<OperationHistoryItem>) : OperationHistoryUiState
     data object Error : OperationHistoryUiState
 }
+
+/** Operation types actually recorded today, offered as filter options. */
+val filterableOperationTypes: List<OperationType> = listOf(
+    OperationType.IMPORT_DOCUMENT,
+    OperationType.OPEN_DOCUMENT,
+    OperationType.RENAME_DOCUMENT,
+    OperationType.SHARE_DOCUMENT,
+    OperationType.AUTHORIZE_FOLDER,
+    OperationType.REMOVE_FOLDER,
+    OperationType.SYNC_FOLDERS,
+    OperationType.REMOVE_FROM_LIBRARY
+)
+
+/** Statuses offered as filter options; UNKNOWN is deliberately excluded. */
+val filterableOperationStatuses: List<OperationStatus> = listOf(
+    OperationStatus.SUCCESS,
+    OperationStatus.FAILURE,
+    OperationStatus.IN_PROGRESS,
+    OperationStatus.CANCELLED
+)
 
 @HiltViewModel
 class OperationHistoryViewModel @Inject constructor(
@@ -41,29 +76,58 @@ class OperationHistoryViewModel @Inject constructor(
     private val _uiState = MutableStateFlow<OperationHistoryUiState>(OperationHistoryUiState.Loading)
     val uiState: StateFlow<OperationHistoryUiState> = _uiState.asStateFlow()
 
+    private val _filter = MutableStateFlow(OperationHistoryFilter())
+    val filter: StateFlow<OperationHistoryFilter> = _filter.asStateFlow()
+
     private var collectJob: Job? = null
 
     init {
         observe()
     }
 
-    /** Restarts collection after a failure; also safe to call while healthy. */
+    /** Restarts collection for the current filter after a failure. */
     fun retry() {
+        _uiState.value = OperationHistoryUiState.Loading
+        observe()
+    }
+
+    /** Selects a type filter, or null for all types. Keeps the status filter. */
+    fun selectType(type: OperationType?) {
+        if (_filter.value.type == type) return
+        _filter.value = _filter.value.copy(type = type)
+        _uiState.value = OperationHistoryUiState.Loading
+        observe()
+    }
+
+    /** Selects a status filter, or null for all statuses. Keeps the type filter. */
+    fun selectStatus(status: OperationStatus?) {
+        if (_filter.value.status == status) return
+        _filter.value = _filter.value.copy(status = status)
+        _uiState.value = OperationHistoryUiState.Loading
+        observe()
+    }
+
+    /** Clears both dimensions and returns to showing all operations. */
+    fun clearFilters() {
+        if (!_filter.value.isActive) return
+        _filter.value = OperationHistoryFilter()
         _uiState.value = OperationHistoryUiState.Loading
         observe()
     }
 
     private fun observe() {
         collectJob?.cancel()
+        val activeFilter = _filter.value
         collectJob = viewModelScope.launch {
             try {
-                // observeHistory() already returns the latest 100 entries,
-                // newest first, from the existing repository/DAO.
-                repository.observeHistory().collect { entries ->
-                    _uiState.value = if (entries.isEmpty()) {
-                        OperationHistoryUiState.Empty
-                    } else {
-                        OperationHistoryUiState.Content(entries.map { it.toItem() })
+                // Each repository flow returns the latest 100 entries
+                // matching the active filter(s), newest first.
+                historyFlow(activeFilter).collect { entries ->
+                    _uiState.value = when {
+                        entries.isNotEmpty() ->
+                            OperationHistoryUiState.Content(entries.map { it.toItem() })
+                        activeFilter.isActive -> OperationHistoryUiState.NoResults
+                        else -> OperationHistoryUiState.Empty
                     }
                 }
             } catch (ce: CancellationException) {
@@ -74,6 +138,9 @@ class OperationHistoryViewModel @Inject constructor(
             }
         }
     }
+
+    private fun historyFlow(filter: OperationHistoryFilter) =
+        repository.observeHistory(operationType = filter.type, status = filter.status)
 }
 
 private fun OperationHistoryEntry.toItem(): OperationHistoryItem = OperationHistoryItem(

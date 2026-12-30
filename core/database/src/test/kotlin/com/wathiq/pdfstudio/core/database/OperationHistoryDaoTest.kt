@@ -100,11 +100,111 @@ class OperationHistoryDaoTest {
     }
 
     @Test
+    fun `combined type and status filter returns latest 100 matching rows only`() {
+        DriverManager.getConnection("jdbc:sqlite::memory:").use { conn ->
+            conn.createStatement().use { stmt ->
+                stmt.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS operation_history (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        operationType TEXT NOT NULL,
+                        sourceUri TEXT NOT NULL,
+                        outputUri TEXT,
+                        status TEXT NOT NULL,
+                        createdAtEpochMs INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+
+            val base = 1_700_000_000_000L
+            conn.prepareStatement(
+                "INSERT INTO operation_history (operationType, sourceUri, outputUri, status, createdAtEpochMs) VALUES (?, ?, ?, ?, ?)"
+            ).use { ps ->
+                fun insert(type: String, uri: String, status: String, createdAt: Long) {
+                    ps.setString(1, type)
+                    ps.setString(2, uri)
+                    ps.setString(3, null)
+                    ps.setString(4, status)
+                    ps.setLong(5, createdAt)
+                    ps.executeUpdate()
+                }
+
+                // 120 rows matching both conditions. Newer partial matches are
+                // interleaved so filtering after LIMIT 100 would lose matches.
+                for (i in 1..120) {
+                    insert(
+                        type = "IMPORT_DOCUMENT",
+                        uri = "content://docs/matching_$i.pdf",
+                        status = "FAILURE",
+                        createdAt = base + i * 10L
+                    )
+                    if (i <= 30) {
+                        insert(
+                            type = "IMPORT_DOCUMENT",
+                            uri = "content://docs/type_only_$i.pdf",
+                            status = "SUCCESS",
+                            createdAt = base + i * 10L + 5L
+                        )
+                        insert(
+                            type = "RENAME_DOCUMENT",
+                            uri = "content://docs/status_only_$i.pdf",
+                            status = "FAILURE",
+                            createdAt = base + i * 10L + 7L
+                        )
+                        insert(
+                            type = "RENAME_DOCUMENT",
+                            uri = "content://docs/neither_$i.pdf",
+                            status = "SUCCESS",
+                            createdAt = base + i * 10L + 9L
+                        )
+                    }
+                }
+            }
+
+            // Exact SQL contract used by OperationHistoryDao.observeFiltered.
+            val rows = mutableListOf<Triple<String, String, Long>>()
+            val uris = mutableListOf<String>()
+            conn.prepareStatement(
+                "SELECT * FROM operation_history " +
+                    "WHERE (? IS NULL OR operationType = ?) " +
+                    "AND (? IS NULL OR status = ?) " +
+                    "ORDER BY createdAtEpochMs DESC, id DESC LIMIT 100"
+            ).use { ps ->
+                ps.setString(1, "IMPORT_DOCUMENT")
+                ps.setString(2, "IMPORT_DOCUMENT")
+                ps.setString(3, "FAILURE")
+                ps.setString(4, "FAILURE")
+                ps.executeQuery().use { rs ->
+                    while (rs.next()) {
+                        rows.add(
+                            Triple(
+                                rs.getString("operationType"),
+                                rs.getString("status"),
+                                rs.getLong("createdAtEpochMs")
+                            )
+                        )
+                        uris.add(rs.getString("sourceUri"))
+                    }
+                }
+            }
+
+            assertEquals(100, rows.size)
+            assertTrue(rows.all { it.first == "IMPORT_DOCUMENT" && it.second == "FAILURE" })
+            assertTrue(uris.none { it.contains("type_only") || it.contains("status_only") || it.contains("neither") })
+            assertEquals("content://docs/matching_120.pdf", uris.first())
+            assertEquals("content://docs/matching_21.pdf", uris.last())
+            assertEquals(
+                rows.map { it.third }.sortedDescending(),
+                rows.map { it.third }
+            )
+        }
+    }
+
+    @Test
     fun `operation history dao exposes required methods and room schema v2 remains unchanged`() {
         val methods = OperationHistoryDao::class.java.methods.map { it.name }.toSet()
-        assertTrue(methods.contains("observeHistory"))
-        assertTrue(methods.contains("observeByType"))
-        assertTrue(methods.contains("observeByStatus"))
+        assertTrue(methods.contains("observeFiltered"))
         assertTrue(methods.contains("getById"))
         assertTrue(methods.contains("count"))
         assertTrue(methods.contains("insert"))

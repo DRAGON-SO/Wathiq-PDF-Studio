@@ -876,13 +876,15 @@ class DocumentRepositoryTest {
             entries.value = emptyList()
         }
 
-        override fun observeHistory(): Flow<List<OperationHistoryEntry>> = entries
-
-        override fun observeHistoryByType(operationType: OperationType): Flow<List<OperationHistoryEntry>> =
-            entries.map { list -> list.filter { it.operationType == operationType } }
-
-        override fun observeHistoryByStatus(status: OperationStatus): Flow<List<OperationHistoryEntry>> =
-            entries.map { list -> list.filter { it.status == status } }
+        override fun observeHistory(
+            operationType: OperationType?,
+            status: OperationStatus?
+        ): Flow<List<OperationHistoryEntry>> = entries.map { list ->
+            list.filter {
+                (operationType == null || it.operationType == operationType) &&
+                    (status == null || it.status == status)
+            }
+        }
 
         override suspend fun recordOperation(
             operationType: OperationType,

@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -22,11 +23,13 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -55,6 +58,7 @@ fun OperationHistoryScreen(
     viewModel: OperationHistoryViewModel = hiltViewModel()
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val filter by viewModel.filter.collectAsStateWithLifecycle()
     val isArabic = effectiveLanguage.isArabic
 
     Scaffold(
@@ -72,11 +76,19 @@ fun OperationHistoryScreen(
             )
         }
     ) { innerPadding ->
-        Box(
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
+            OperationHistoryFilterBar(
+                filter = filter,
+                isArabic = isArabic,
+                onSelectType = viewModel::selectType,
+                onSelectStatus = viewModel::selectStatus,
+                onClearFilters = viewModel::clearFilters
+            )
+            Box(modifier = Modifier.fillMaxSize()) {
             when (val current = state) {
                 OperationHistoryUiState.Loading -> Column(
                     modifier = Modifier.align(Alignment.Center),
@@ -141,6 +153,32 @@ fun OperationHistoryScreen(
                     }
                 }
 
+                OperationHistoryUiState.NoResults -> Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.History,
+                        contentDescription = null,
+                        modifier = Modifier.size(48.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = if (isArabic) {
+                            "لا توجد عمليات مطابقة للتصفية"
+                        } else {
+                            "No operations match the filter"
+                        },
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    TextButton(onClick = viewModel::clearFilters) {
+                        Text(if (isArabic) "إلغاء التصفية" else "Clear filters")
+                    }
+                }
+
                 is OperationHistoryUiState.Content -> LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(16.dp),
@@ -150,6 +188,76 @@ fun OperationHistoryScreen(
                         OperationHistoryRow(item = item, isArabic = isArabic)
                     }
                 }
+            }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun OperationHistoryFilterBar(
+    filter: OperationHistoryFilter,
+    isArabic: Boolean,
+    onSelectType: (OperationType?) -> Unit,
+    onSelectStatus: (OperationStatus?) -> Unit,
+    onClearFilters: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (isArabic) "نوع العملية" else "Operation type",
+                style = MaterialTheme.typography.labelLarge
+            )
+            if (filter.isActive) {
+                TextButton(onClick = onClearFilters) {
+                    Text(if (isArabic) "إلغاء التصفية" else "Clear filters")
+                }
+            }
+        }
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            item {
+                FilterChip(
+                    selected = filter.type == null,
+                    onClick = { onSelectType(null) },
+                    label = { Text(if (isArabic) "الكل" else "All") }
+                )
+            }
+            items(filterableOperationTypes, key = { it.name }) { type ->
+                FilterChip(
+                    selected = filter.type == type,
+                    onClick = { onSelectType(type) },
+                    label = { Text(type.label(isArabic)) }
+                )
+            }
+        }
+        Text(
+            text = if (isArabic) "حالة العملية" else "Operation status",
+            style = MaterialTheme.typography.labelLarge
+        )
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            item {
+                FilterChip(
+                    selected = filter.status == null,
+                    onClick = { onSelectStatus(null) },
+                    label = { Text(if (isArabic) "الكل" else "All") }
+                )
+            }
+            items(filterableOperationStatuses, key = { it.name }) { status ->
+                FilterChip(
+                    selected = filter.status == status,
+                    onClick = { onSelectStatus(status) },
+                    label = { Text(status.label(isArabic)) }
+                )
             }
         }
     }
