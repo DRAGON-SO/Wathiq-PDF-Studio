@@ -53,13 +53,13 @@ class DefaultOperationHistoryRepository @Inject constructor(
     private val dispatchers: DispatcherProvider
 ) : OperationHistoryRepository {
 
+    // Read failures propagate to the collector so the UI can show a real
+    // Error state with retry instead of a misleading empty list. The
+    // by-type/by-status flows below keep their previous behaviour until
+    // the filtering step revisits them.
     override fun observeHistory(): Flow<List<OperationHistoryEntry>> =
         operationHistoryDao.observeHistory()
             .map { entities -> entities.map { it.toDomain() } }
-            .catch { throwable ->
-                if (throwable is CancellationException) throw throwable
-                emit(emptyList())
-            }
             .flowOn(dispatchers.io)
 
     override fun observeHistoryByType(operationType: OperationType): Flow<List<OperationHistoryEntry>> =

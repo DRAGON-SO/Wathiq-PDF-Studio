@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -32,6 +33,7 @@ import com.wathiq.pdfstudio.core.common.preferences.isArabic
 @Composable
 fun SettingsScreen(
     onNavigateBack: () -> Unit,
+    onOpenHistory: () -> Unit,
     effectiveLanguage: AppLanguage,
     viewModel: SettingsViewModel = hiltViewModel()
 ) {
@@ -149,6 +151,13 @@ fun SettingsScreen(
                             onClick = { viewModel.updateThemeMode(ThemeMode.DARK) },
                             label = { Text(if (isArabic) "داكن" else "Dark") }
                         )
+                    }
+
+                    Button(
+                        onClick = onOpenHistory,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (isArabic) "سجل العمليات" else "Operation history")
                     }
                 }
             }
