@@ -12,16 +12,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.History
 import androidx.compose.material.icons.filled.HourglassEmpty
 import androidx.compose.material.icons.filled.RemoveCircle
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -31,10 +35,13 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -64,9 +71,21 @@ fun OperationHistoryScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val filter by viewModel.filter.collectAsStateWithLifecycle()
+    val detailState by viewModel.detailState.collectAsStateWithLifecycle()
+    val deletionConfirmation by viewModel.deletionConfirmation.collectAsStateWithLifecycle()
+    val message by viewModel.message.collectAsStateWithLifecycle()
+    val listState = rememberLazyListState()
+    val snackbarHostState = remember { SnackbarHostState() }
     val isArabic = effectiveLanguage.isArabic
 
+    LaunchedEffect(message, isArabic) {
+        val current = message ?: return@LaunchedEffect
+        snackbarHostState.showSnackbar(current.text(isArabic))
+        viewModel.consumeMessage()
+    }
+
     Scaffold(
+        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
         topBar = {
             TopAppBar(
                 title = { Text(if (isArabic) "سجل العمليات" else "Operation history") },
@@ -75,6 +94,23 @@ fun OperationHistoryScreen(
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = if (isArabic) "رجوع" else "Back"
+                        )
+                    }
+                },
+                actions = {
+                    IconButton(
+                        onClick = viewModel::requestClearAll,
+                        enabled = deletionConfirmation == null &&
+                            (state is OperationHistoryUiState.Content ||
+                                state == OperationHistoryUiState.NoResults)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Delete,
+                            contentDescription = if (isArabic) {
+                                "مسح سجل العمليات بالكامل"
+                            } else {
+                                "Clear all operation history"
+                            }
                         )
                     }
                 }
@@ -209,17 +245,239 @@ fun OperationHistoryScreen(
                 }
 
                 is OperationHistoryUiState.Content -> LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     items(current.items, key = { it.id }) { item ->
-                        OperationHistoryRow(item = item, isArabic = isArabic)
+                        OperationHistoryRow(
+                            item = item,
+                            isArabic = isArabic,
+                            onClick = { viewModel.openDetails(item.id) },
+                            onDelete = { viewModel.requestDelete(item) }
+                        )
                     }
                 }
             }
             }
         }
+    }
+
+    detailState?.let { detail ->
+        OperationHistoryDetailDialog(
+            state = detail,
+            isArabic = isArabic,
+            onRetry = viewModel::retryDetails,
+            onDismiss = viewModel::closeDetails
+        )
+    }
+
+    deletionConfirmation?.let { confirmation ->
+        OperationHistoryDeletionDialog(
+            confirmation = confirmation,
+            isArabic = isArabic,
+            onConfirm = viewModel::confirmDeletion,
+            onCancel = viewModel::cancelDeletion
+        )
+    }
+}
+
+private fun OperationHistoryMessage.text(isArabic: Boolean): String = when (this) {
+    OperationHistoryMessage.DELETE_SUCCEEDED ->
+        if (isArabic) "تم حذف العملية من السجل" else "Operation removed from history"
+    OperationHistoryMessage.DELETE_FAILED ->
+        if (isArabic) "تعذّر حذف العملية من السجل" else "Could not remove the operation"
+    OperationHistoryMessage.CLEAR_SUCCEEDED ->
+        if (isArabic) "تم مسح سجل العمليات" else "Operation history cleared"
+    OperationHistoryMessage.CLEAR_FAILED ->
+        if (isArabic) "تعذّر مسح سجل العمليات" else "Could not clear operation history"
+}
+
+@Composable
+private fun OperationHistoryDeletionDialog(
+    confirmation: OperationHistoryDeletionConfirmation,
+    isArabic: Boolean,
+    onConfirm: () -> Unit,
+    onCancel: () -> Unit
+) {
+    val inProgress = confirmation.inProgress
+    AlertDialog(
+        onDismissRequest = onCancel,
+        title = {
+            Text(
+                when (confirmation) {
+                    is OperationHistoryDeletionConfirmation.DeleteEntry ->
+                        if (isArabic) "حذف هذه العملية؟" else "Delete this operation?"
+                    is OperationHistoryDeletionConfirmation.ClearAll ->
+                        if (isArabic) "مسح سجل العمليات بالكامل؟"
+                        else "Clear all operation history?"
+                }
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    when (confirmation) {
+                        is OperationHistoryDeletionConfirmation.DeleteEntry -> {
+                            val name = confirmation.displayName
+                            if (isArabic) {
+                                (if (name != null) "سيُحذف سجل «$name» فقط. " else "") +
+                                    "لن يُحذف أي ملف من جهازك، ولا يمكن التراجع عن حذف السجل."
+                            } else {
+                                (if (name != null) "Only the history record for \u201C$name\u201D will be removed. " else "") +
+                                    "No file on your device will be deleted, and this cannot be undone."
+                            }
+                        }
+                        is OperationHistoryDeletionConfirmation.ClearAll ->
+                            if (isArabic) {
+                                "سيُحذف سجل جميع العمليات نهائياً ولا يمكن التراجع عن ذلك. " +
+                                    "لن تُحذف أي ملفات أو مستندات من جهازك."
+                            } else {
+                                "All operation history records will be permanently removed " +
+                                    "and this cannot be undone. No files or documents on " +
+                                    "your device will be deleted."
+                            }
+                    }
+                )
+                if (inProgress) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                        Text(if (isArabic) "جارٍ الحذف…" else "Deleting…")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = onConfirm,
+                enabled = !inProgress,
+                colors = ButtonDefaults.textButtonColors(
+                    contentColor = MaterialTheme.colorScheme.error
+                )
+            ) {
+                Text(
+                    when (confirmation) {
+                        is OperationHistoryDeletionConfirmation.DeleteEntry ->
+                            if (isArabic) "حذف" else "Delete"
+                        is OperationHistoryDeletionConfirmation.ClearAll ->
+                            if (isArabic) "مسح الكل" else "Clear all"
+                    }
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onCancel, enabled = !inProgress) {
+                Text(if (isArabic) "إلغاء" else "Cancel")
+            }
+        }
+    )
+}
+
+@Composable
+private fun OperationHistoryDetailDialog(
+    state: OperationHistoryDetailUiState,
+    isArabic: Boolean,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(if (isArabic) "تفاصيل العملية" else "Operation details") },
+        text = {
+            when (state) {
+                OperationHistoryDetailUiState.Loading -> Row(
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                    Text(if (isArabic) "جارٍ تحميل التفاصيل…" else "Loading details…")
+                }
+                OperationHistoryDetailUiState.NotFound -> Text(
+                    if (isArabic) "لم تعد هذه العملية موجودة في السجل."
+                    else "This operation is no longer in the history."
+                )
+                OperationHistoryDetailUiState.Error -> Column(
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Text(
+                        if (isArabic) "تعذّر تحميل تفاصيل العملية."
+                        else "Could not load operation details.",
+                        color = MaterialTheme.colorScheme.error
+                    )
+                    Button(onClick = onRetry) {
+                        Text(if (isArabic) "إعادة المحاولة" else "Retry")
+                    }
+                }
+                is OperationHistoryDetailUiState.Content -> {
+                    val detail = state.detail
+                    val locale = remember(isArabic) {
+                        if (isArabic) Locale("ar") else Locale.ENGLISH
+                    }
+                    val date = remember(detail.createdAtEpochMs, locale) {
+                        DateFormat.getDateInstance(DateFormat.MEDIUM, locale)
+                            .format(Date(detail.createdAtEpochMs))
+                    }
+                    val time = remember(detail.createdAtEpochMs, locale) {
+                        DateFormat.getTimeInstance(DateFormat.SHORT, locale)
+                            .format(Date(detail.createdAtEpochMs))
+                    }
+                    val unavailable = if (isArabic) "الاسم غير متاح" else "Name unavailable"
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        DetailRow(
+                            if (isArabic) "نوع العملية" else "Operation type",
+                            detail.operationType.label(isArabic)
+                        )
+                        DetailRow(
+                            if (isArabic) "الحالة" else "Status",
+                            detail.status.label(isArabic)
+                        )
+                        DetailRow(if (isArabic) "التاريخ" else "Date", date)
+                        DetailRow(if (isArabic) "الوقت" else "Time", time)
+                        DetailRow(
+                            if (isArabic) "اسم المصدر" else "Source name",
+                            detail.sourceName ?: unavailable
+                        )
+                        if (detail.hasOutput) {
+                            DetailRow(
+                                if (isArabic) "اسم الناتج" else "Output name",
+                                detail.outputName ?: unavailable
+                            )
+                        }
+                        if (detail.status == OperationStatus.FAILURE) {
+                            DetailRow(
+                                if (isArabic) "رسالة الخطأ" else "Error message",
+                                detail.errorMessage ?: if (isArabic) {
+                                    "لا توجد تفاصيل خطأ مسجلة"
+                                } else {
+                                    "No error details recorded"
+                                }
+                            )
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text(if (isArabic) "إغلاق" else "Close")
+            }
+        }
+    )
+}
+
+@Composable
+private fun DetailRow(label: String, value: String) {
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(text = value, style = MaterialTheme.typography.bodyMedium)
     }
 }
 
@@ -333,7 +591,12 @@ private fun OperationHistoryFilterBar(
 }
 
 @Composable
-private fun OperationHistoryRow(item: OperationHistoryItem, isArabic: Boolean) {
+private fun OperationHistoryRow(
+    item: OperationHistoryItem,
+    isArabic: Boolean,
+    onClick: () -> Unit,
+    onDelete: () -> Unit
+) {
     val locale = remember(isArabic) { if (isArabic) Locale("ar") else Locale.ENGLISH }
     val dateTime = remember(item.createdAtEpochMs, locale) {
         val date = Date(item.createdAtEpochMs)
@@ -342,7 +605,7 @@ private fun OperationHistoryRow(item: OperationHistoryItem, isArabic: Boolean) {
         "$datePart • $timePart"
     }
 
-    Card(modifier = Modifier.fillMaxWidth()) {
+    Card(onClick = onClick, modifier = Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -384,6 +647,17 @@ private fun OperationHistoryRow(item: OperationHistoryItem, isArabic: Boolean) {
                 style = MaterialTheme.typography.labelMedium,
                 color = item.status.color()
             )
+            IconButton(onClick = onDelete) {
+                Icon(
+                    imageVector = Icons.Filled.Delete,
+                    contentDescription = if (isArabic) {
+                        "حذف العملية من السجل"
+                    } else {
+                        "Delete operation from history"
+                    },
+                    tint = MaterialTheme.colorScheme.error
+                )
+            }
         }
     }
 }

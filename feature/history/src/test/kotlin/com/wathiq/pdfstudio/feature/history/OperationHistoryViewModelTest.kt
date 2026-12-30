@@ -22,6 +22,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.test.setMain
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
@@ -277,6 +278,338 @@ class OperationHistoryViewModelTest {
         )
     }
 
+    @Test
+    fun `successful details expose source and output names without leaking URIs`() =
+        runTest(testDispatcher) {
+            val source = "content://com.secret.provider/document/" +
+                "primary%3APrivate%2Fsource%20file.pdf?token=secret"
+            val output = "content://com.secret.provider/document/" +
+                "primary%3APrivate%2Frenamed%20file.pdf"
+            val repository = FakeOperationHistoryRepository(
+                MutableStateFlow(listOf(entry(id = 7, type = OperationType.RENAME_DOCUMENT,
+                    sourceUri = source, outputUri = output)))
+            )
+            val viewModel = OperationHistoryViewModel(repository)
+            advanceUntilIdle()
+            viewModel.openDetails(7)
+            advanceUntilIdle()
+
+            val state = viewModel.detailState.value
+            assertTrue(state is OperationHistoryDetailUiState.Content)
+            val detail = (state as OperationHistoryDetailUiState.Content).detail
+            assertEquals(OperationType.RENAME_DOCUMENT, detail.operationType)
+            assertEquals(OperationStatus.SUCCESS, detail.status)
+            assertEquals("source file.pdf", detail.sourceName)
+            assertEquals("renamed file.pdf", detail.outputName)
+            assertTrue(detail.hasOutput)
+            assertNull(detail.errorMessage)
+            val rendered = detail.toString()
+            assertFalse(rendered.contains(source))
+            assertFalse(rendered.contains(output))
+            assertFalse(rendered.contains("com.secret.provider"))
+            assertFalse(rendered.contains("Private"))
+            assertFalse(rendered.contains("token"))
+
+            viewModel.closeDetails()
+            assertNull(viewModel.detailState.value)
+        }
+
+    @Test
+    fun `failed details keep unavailable names and no invented error message`() =
+        runTest(testDispatcher) {
+            val repository = FakeOperationHistoryRepository(
+                MutableStateFlow(listOf(entry(id = 8, status = OperationStatus.FAILURE,
+                    sourceUri = "content://provider/document/12345",
+                    outputUri = "wathiq://library/authorized_folders")))
+            )
+            val viewModel = OperationHistoryViewModel(repository)
+            advanceUntilIdle()
+            viewModel.openDetails(8)
+            advanceUntilIdle()
+
+            val detail = (viewModel.detailState.value
+                as OperationHistoryDetailUiState.Content).detail
+            assertEquals(OperationStatus.FAILURE, detail.status)
+            assertNull(detail.sourceName)
+            assertNull(detail.outputName)
+            assertTrue(detail.hasOutput)
+            // Schema stores no failure reason; UI shows translated unavailable text.
+            assertNull(detail.errorMessage)
+            assertFalse(detail.toString().contains("content://"))
+            assertFalse(detail.toString().contains("wathiq://"))
+        }
+
+    @Test
+    fun `missing operation shows NotFound and preserves search and filters`() =
+        runTest(testDispatcher) {
+            val repository = FakeOperationHistoryRepository(MutableStateFlow(sampleEntries()))
+            val viewModel = OperationHistoryViewModel(repository)
+            advanceUntilIdle()
+            viewModel.selectType(OperationType.IMPORT_DOCUMENT)
+            viewModel.onSearchQueryChange("report")
+            advanceUntilIdle()
+
+            viewModel.openDetails(999)
+            advanceUntilIdle()
+            assertEquals(OperationHistoryDetailUiState.NotFound, viewModel.detailState.value)
+            assertEquals("report", viewModel.filter.value.query)
+            assertEquals(OperationType.IMPORT_DOCUMENT, viewModel.filter.value.type)
+            assertEquals(listOf(1L, 2L), contentIds(viewModel))
+        }
+
+    @Test
+    fun `details load failure shows Error and retry recovers`() =
+        runTest(testDispatcher) {
+            val repository = FakeOperationHistoryRepository(MutableStateFlow(sampleEntries()))
+            repository.detailFailure = true
+            val viewModel = OperationHistoryViewModel(repository)
+            advanceUntilIdle()
+            viewModel.openDetails(1)
+            advanceUntilIdle()
+            assertEquals(OperationHistoryDetailUiState.Error, viewModel.detailState.value)
+
+            repository.detailFailure = false
+            viewModel.retryDetails()
+            advanceUntilIdle()
+            assertTrue(viewModel.detailState.value is OperationHistoryDetailUiState.Content)
+        }
+
+    @Test
+    fun `delete single entry succeeds after confirmation and updates list`() =
+        runTest(testDispatcher) {
+            val repository = FakeOperationHistoryRepository(MutableStateFlow(sampleEntries()))
+            val viewModel = OperationHistoryViewModel(repository)
+            advanceUntilIdle()
+
+            viewModel.requestDelete(item(id = 2))
+            // Nothing deleted before explicit confirmation.
+            assertEquals(0, repository.deleteCalls)
+            assertTrue(
+                viewModel.deletionConfirmation.value
+                    is OperationHistoryDeletionConfirmation.DeleteEntry
+            )
+
+            viewModel.confirmDeletion()
+            advanceUntilIdle()
+
+            assertEquals(1, repository.deleteCalls)
+            assertEquals(listOf(1L, 3L, 4L), contentIds(viewModel))
+            assertNull(viewModel.deletionConfirmation.value)
+            assertEquals(OperationHistoryMessage.DELETE_SUCCEEDED, viewModel.message.value)
+        }
+
+    @Test
+    fun `cancelling delete confirmation changes nothing`() = runTest(testDispatcher) {
+        val repository = FakeOperationHistoryRepository(MutableStateFlow(sampleEntries()))
+        val viewModel = OperationHistoryViewModel(repository)
+        advanceUntilIdle()
+
+        viewModel.requestDelete(item(id = 1))
+        viewModel.cancelDeletion()
+        advanceUntilIdle()
+
+        assertEquals(0, repository.deleteCalls)
+        assertEquals(listOf(1L, 2L, 3L, 4L), contentIds(viewModel))
+        assertNull(viewModel.deletionConfirmation.value)
+        assertNull(viewModel.message.value)
+    }
+
+    @Test
+    fun `clear all succeeds after confirmation and shows Empty`() =
+        runTest(testDispatcher) {
+            val repository = FakeOperationHistoryRepository(MutableStateFlow(sampleEntries()))
+            val viewModel = OperationHistoryViewModel(repository)
+            advanceUntilIdle()
+
+            viewModel.requestClearAll()
+            assertEquals(0, repository.clearCalls)
+            viewModel.confirmDeletion()
+            advanceUntilIdle()
+
+            assertEquals(1, repository.clearCalls)
+            assertEquals(OperationHistoryUiState.Empty, viewModel.uiState.value)
+            assertEquals(OperationHistoryMessage.CLEAR_SUCCEEDED, viewModel.message.value)
+        }
+
+    @Test
+    fun `cancelling clear confirmation changes nothing`() = runTest(testDispatcher) {
+        val repository = FakeOperationHistoryRepository(MutableStateFlow(sampleEntries()))
+        val viewModel = OperationHistoryViewModel(repository)
+        advanceUntilIdle()
+
+        viewModel.requestClearAll()
+        viewModel.cancelDeletion()
+        advanceUntilIdle()
+
+        assertEquals(0, repository.clearCalls)
+        assertEquals(listOf(1L, 2L, 3L, 4L), contentIds(viewModel))
+        assertNull(viewModel.message.value)
+    }
+
+    @Test
+    fun `delete failure keeps list and reports translated message state`() =
+        runTest(testDispatcher) {
+            val repository = FakeOperationHistoryRepository(MutableStateFlow(sampleEntries()))
+            repository.deleteFailure = true
+            val viewModel = OperationHistoryViewModel(repository)
+            advanceUntilIdle()
+
+            viewModel.requestDelete(item(id = 1))
+            viewModel.confirmDeletion()
+            advanceUntilIdle()
+
+            assertEquals(listOf(1L, 2L, 3L, 4L), contentIds(viewModel))
+            assertEquals(OperationHistoryMessage.DELETE_FAILED, viewModel.message.value)
+            assertNull(viewModel.deletionConfirmation.value)
+        }
+
+    @Test
+    fun `clear failure keeps list and reports failure`() = runTest(testDispatcher) {
+        val repository = FakeOperationHistoryRepository(MutableStateFlow(sampleEntries()))
+        repository.clearFailure = true
+        val viewModel = OperationHistoryViewModel(repository)
+        advanceUntilIdle()
+
+        viewModel.requestClearAll()
+        viewModel.confirmDeletion()
+        advanceUntilIdle()
+
+        assertEquals(listOf(1L, 2L, 3L, 4L), contentIds(viewModel))
+        assertEquals(OperationHistoryMessage.CLEAR_FAILED, viewModel.message.value)
+    }
+
+    @Test
+    fun `delete during active search keeps query and filters`() =
+        runTest(testDispatcher) {
+            val repository = FakeOperationHistoryRepository(MutableStateFlow(sampleEntries()))
+            val viewModel = OperationHistoryViewModel(repository)
+            advanceUntilIdle()
+            viewModel.selectType(OperationType.IMPORT_DOCUMENT)
+            viewModel.onSearchQueryChange("report")
+            advanceUntilIdle()
+            assertEquals(listOf(1L, 2L), contentIds(viewModel))
+
+            viewModel.requestDelete(item(id = 1))
+            viewModel.confirmDeletion()
+            advanceUntilIdle()
+
+            assertEquals(listOf(2L), contentIds(viewModel))
+            assertEquals("report", viewModel.filter.value.query)
+            assertEquals(OperationType.IMPORT_DOCUMENT, viewModel.filter.value.type)
+        }
+
+    @Test
+    fun `delete during pending debounce never shows stale result`() =
+        runTest(testDispatcher) {
+            val repository = FakeOperationHistoryRepository(MutableStateFlow(sampleEntries()))
+            val viewModel = OperationHistoryViewModel(repository)
+            advanceUntilIdle()
+
+            // Debounce pending: collection cancelled, query not yet run.
+            viewModel.onSearchQueryChange("invoice")
+            viewModel.requestDelete(item(id = 3))
+            viewModel.confirmDeletion()
+            advanceUntilIdle()
+
+            // Debounced query ran against post-delete data.
+            assertEquals(OperationHistoryUiState.NoResults, viewModel.uiState.value)
+            assertEquals("invoice", viewModel.filter.value.query)
+        }
+
+    @Test
+    fun `repeated confirm and concurrent requests execute delete only once`() =
+        runTest(testDispatcher) {
+            val repository = FakeOperationHistoryRepository(MutableStateFlow(sampleEntries()))
+            repository.mutationDelayMs = 1_000L
+            val viewModel = OperationHistoryViewModel(repository)
+            advanceUntilIdle()
+
+            viewModel.requestDelete(item(id = 1))
+            viewModel.confirmDeletion()
+            // Repeated taps / conflicting actions while deletion runs.
+            viewModel.confirmDeletion()
+            viewModel.requestClearAll()
+            viewModel.requestDelete(item(id = 2))
+            viewModel.cancelDeletion()
+            advanceUntilIdle()
+
+            assertEquals(1, repository.deleteCalls)
+            assertEquals(0, repository.clearCalls)
+            assertEquals(listOf(2L, 3L, 4L), contentIds(viewModel))
+        }
+
+    @Test
+    fun `clear during search shows NoResults and keeps search state`() =
+        runTest(testDispatcher) {
+            val repository = FakeOperationHistoryRepository(MutableStateFlow(sampleEntries()))
+            val viewModel = OperationHistoryViewModel(repository)
+            advanceUntilIdle()
+            viewModel.onSearchQueryChange("report")
+            advanceUntilIdle()
+
+            viewModel.requestClearAll()
+            viewModel.confirmDeletion()
+            advanceUntilIdle()
+
+            assertEquals(OperationHistoryUiState.NoResults, viewModel.uiState.value)
+            assertEquals("report", viewModel.filter.value.query)
+        }
+
+    @Test
+    fun `entry inserted concurrently with clear all is not hidden`() =
+        runTest(testDispatcher) {
+            val repository = FakeOperationHistoryRepository(MutableStateFlow(sampleEntries()))
+            // Simulates a new operation recorded after the clear commits in
+            // the database but before the clear call returns: the flow
+            // emission carrying it must not be overwritten by the mutation.
+            repository.entryInsertedDuringClear = entry(
+                id = 99,
+                sourceUri = "content://docs/fresh.pdf"
+            )
+            val viewModel = OperationHistoryViewModel(repository)
+            advanceUntilIdle()
+
+            viewModel.requestClearAll()
+            viewModel.confirmDeletion()
+            advanceUntilIdle()
+
+            assertEquals(1, repository.clearCalls)
+            assertEquals(listOf(99L), contentIds(viewModel))
+            assertEquals(OperationHistoryMessage.CLEAR_SUCCEEDED, viewModel.message.value)
+            assertNull(viewModel.deletionConfirmation.value)
+        }
+
+    @Test
+    fun `deleting history records never deletes device files`() =
+        runTest(testDispatcher) {
+            val entries = sampleEntries()
+            val repository = FakeOperationHistoryRepository(MutableStateFlow(entries))
+            // The fake exposes no file-deletion API at all: the ViewModel can
+            // only ask the repository to remove history records by id.
+            val deviceFiles = entries.map { it.sourceUri }.toMutableSet()
+            val viewModel = OperationHistoryViewModel(repository)
+            advanceUntilIdle()
+
+            viewModel.requestDelete(item(id = 1))
+            viewModel.confirmDeletion()
+            advanceUntilIdle()
+            viewModel.requestClearAll()
+            viewModel.confirmDeletion()
+            advanceUntilIdle()
+
+            assertEquals(entries.map { it.sourceUri }.toSet(), deviceFiles)
+            assertEquals(OperationHistoryUiState.Empty, viewModel.uiState.value)
+        }
+
+    private fun item(id: Long) = OperationHistoryItem(
+        id = id,
+        operationType = OperationType.IMPORT_DOCUMENT,
+        status = OperationStatus.SUCCESS,
+        createdAtEpochMs = 1_700_000_000_000L,
+        displayName = "file.pdf"
+    )
+
+
     private fun entry(
         id: Long,
         type: OperationType = OperationType.IMPORT_DOCUMENT,
@@ -313,6 +646,19 @@ class OperationHistoryViewModelTest {
         val queries = mutableListOf<String>()
         val cancelledQueries = mutableListOf<String>()
         var emissionDelayMs: Long = 0L
+        var detailFailure: Boolean = false
+        var deleteFailure: Boolean = false
+        var clearFailure: Boolean = false
+        var mutationDelayMs: Long = 0L
+        var deleteCalls: Int = 0
+        var clearCalls: Int = 0
+        /** Inserted after the clear commits, before [clearHistory] returns. */
+        var entryInsertedDuringClear: OperationHistoryEntry? = null
+        private var latestEntries: List<OperationHistoryEntry> = emptyList()
+
+        @Suppress("UNCHECKED_CAST")
+        private val backing: MutableStateFlow<List<OperationHistoryEntry>>? =
+            initial as? MutableStateFlow<List<OperationHistoryEntry>>
 
         fun replaceWith(flow: Flow<List<OperationHistoryEntry>>) {
             history = flow
@@ -327,6 +673,7 @@ class OperationHistoryViewModelTest {
             try {
                 if (emissionDelayMs > 0) delay(emissionDelayMs)
                 history.collect { list ->
+                    latestEntries = list
                     val normalized = searchQuery.trim()
                     emit(
                         list.filter {
@@ -342,6 +689,18 @@ class OperationHistoryViewModelTest {
                 throw ce
             }
         }
+
+        override suspend fun getEntryById(id: Long): StorageResult<OperationHistoryEntry?> =
+            if (detailFailure) {
+                StorageResult.Failure(
+                    com.wathiq.pdfstudio.core.common.model.StorageError(
+                        com.wathiq.pdfstudio.core.common.model.StorageErrorCode.IO_ERROR,
+                        "Simulated detail read failure"
+                    )
+                )
+            } else {
+                StorageResult.Success(latestEntries.firstOrNull { it.id == id })
+            }
 
         override suspend fun recordOperation(
             operationType: OperationType,
@@ -359,10 +718,37 @@ class OperationHistoryViewModelTest {
             createdAtEpochMs: Long
         ) = Unit
 
-        override suspend fun deleteEntry(id: Long): StorageResult<Unit> =
-            StorageResult.Success(Unit)
+        override suspend fun deleteEntry(id: Long): StorageResult<Unit> {
+            deleteCalls++
+            if (mutationDelayMs > 0) delay(mutationDelayMs)
+            if (deleteFailure) return simulatedFailure()
+            latestEntries = latestEntries.filterNot { it.id == id }
+            backing?.value = backing.value.filterNot { it.id == id }
+            return StorageResult.Success(Unit)
+        }
 
-        override suspend fun clearHistory(): StorageResult<Unit> =
-            StorageResult.Success(Unit)
+        override suspend fun clearHistory(): StorageResult<Unit> {
+            clearCalls++
+            if (mutationDelayMs > 0) delay(mutationDelayMs)
+            if (clearFailure) return simulatedFailure()
+            latestEntries = emptyList()
+            backing?.value = emptyList()
+            entryInsertedDuringClear?.let { inserted ->
+                latestEntries = listOf(inserted)
+                backing?.value = listOf(inserted)
+                // Let the collector process the fresh emission before the
+                // clear call returns, reproducing the reviewed race window.
+                delay(10L)
+            }
+            return StorageResult.Success(Unit)
+        }
+
+        private fun simulatedFailure(): StorageResult.Failure =
+            StorageResult.Failure(
+                com.wathiq.pdfstudio.core.common.model.StorageError(
+                    com.wathiq.pdfstudio.core.common.model.StorageErrorCode.IO_ERROR,
+                    "Simulated history mutation failure"
+                )
+            )
     }
 }

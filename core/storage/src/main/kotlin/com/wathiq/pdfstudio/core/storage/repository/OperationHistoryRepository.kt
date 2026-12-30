@@ -39,6 +39,9 @@ interface OperationHistoryRepository {
         searchQuery: String = ""
     ): Flow<List<OperationHistoryEntry>>
 
+    /** One entry by id, or Success(null) when it no longer exists. */
+    suspend fun getEntryById(id: Long): StorageResult<OperationHistoryEntry?>
+
     suspend fun recordOperation(
         operationType: OperationType,
         sourceUri: String,
@@ -142,6 +145,23 @@ class DefaultOperationHistoryRepository @Inject constructor(
         const val HISTORY_LIMIT = 100
         const val SEARCH_PAGE_SIZE = 64
     }
+
+    override suspend fun getEntryById(id: Long): StorageResult<OperationHistoryEntry?> =
+        withContext(dispatchers.io) {
+            try {
+                StorageResult.Success(operationHistoryDao.getById(id)?.toDomain())
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                StorageResult.Failure(
+                    StorageError(
+                        code = StorageErrorCode.IO_ERROR,
+                        message = "Failed to load operation history entry",
+                        cause = t
+                    )
+                )
+            }
+        }
 
     override suspend fun recordOperation(
         operationType: OperationType,

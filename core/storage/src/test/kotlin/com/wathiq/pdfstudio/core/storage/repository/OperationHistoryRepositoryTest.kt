@@ -343,6 +343,35 @@ class OperationHistoryRepositoryTest {
     }
 
     @Test
+    fun `getEntryById returns entry missing as null and read failure as Failure`() =
+        runTest(testDispatcher) {
+            val id = (repository.recordOperation(
+                OperationType.RENAME_DOCUMENT, "content://docs/old.pdf",
+                outputUri = "content://docs/new.pdf",
+                status = OperationStatus.FAILURE, createdAtEpochMs = 42L
+            ) as StorageResult.Success).data
+
+            val found = repository.getEntryById(id)
+            assertTrue(found is StorageResult.Success)
+            val entry = (found as StorageResult.Success).data
+            assertEquals(id, entry?.id)
+            assertEquals(OperationStatus.FAILURE, entry?.status)
+            assertEquals("content://docs/new.pdf", entry?.outputUri)
+
+            val missing = repository.getEntryById(999L)
+            assertTrue(missing is StorageResult.Success)
+            assertNull((missing as StorageResult.Success).data)
+
+            fakeDao.throwOnRead = true
+            val failed = repository.getEntryById(id)
+            assertTrue(failed is StorageResult.Failure)
+            assertEquals(
+                StorageErrorCode.IO_ERROR,
+                (failed as StorageResult.Failure).error.code
+            )
+        }
+
+    @Test
     fun `deleteEntry and clearHistory remove records cleanly`() = runTest(testDispatcher) {
         val id1 = (repository.recordOperation(OperationType.IMPORT_DOCUMENT, "content://docs/1.pdf", status = OperationStatus.SUCCESS, createdAtEpochMs = 10L) as StorageResult.Success).data
         repository.recordOperation(OperationType.SHARE_DOCUMENT, "content://docs/2.pdf", status = OperationStatus.SUCCESS, createdAtEpochMs = 20L)
@@ -489,8 +518,10 @@ class OperationHistoryRepositoryTest {
             return page
         }
 
-        override suspend fun getById(id: Long): OperationHistoryEntity? =
-            entries.value.firstOrNull { it.id == id }
+        override suspend fun getById(id: Long): OperationHistoryEntity? {
+            if (throwOnRead) error("Simulated DB read error")
+            return entries.value.firstOrNull { it.id == id }
+        }
 
         override suspend fun count(): Int = entries.value.size
 

@@ -5,6 +5,7 @@ import androidx.lifecycle.viewModelScope
 import com.wathiq.pdfstudio.core.common.model.OperationHistoryEntry
 import com.wathiq.pdfstudio.core.common.model.OperationStatus
 import com.wathiq.pdfstudio.core.common.model.OperationType
+import com.wathiq.pdfstudio.core.common.model.StorageResult
 import com.wathiq.pdfstudio.core.common.model.extractOperationFileName
 import com.wathiq.pdfstudio.core.storage.repository.OperationHistoryRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
@@ -41,6 +42,53 @@ data class OperationHistoryFilter(
 ) {
     val isActive: Boolean get() = type != null || status != null || query.isNotBlank()
     val hasTypeOrStatus: Boolean get() = type != null || status != null
+}
+
+/** Read-only details for one operation; deliberately carries no URI or path. */
+data class OperationHistoryDetail(
+    val id: Long,
+    val operationType: OperationType,
+    val status: OperationStatus,
+    val createdAtEpochMs: Long,
+    val sourceName: String?,
+    val outputName: String?,
+    val hasOutput: Boolean,
+    /** Null: the schema records no failure reason, so none is invented. */
+    val errorMessage: String? = null
+)
+
+sealed interface OperationHistoryDetailUiState {
+    data object Loading : OperationHistoryDetailUiState
+    data object NotFound : OperationHistoryDetailUiState
+    data object Error : OperationHistoryDetailUiState
+    data class Content(val detail: OperationHistoryDetail) : OperationHistoryDetailUiState
+}
+
+/**
+ * Pending destructive action awaiting explicit confirmation. Deleting a
+ * history entry removes only the history record; source/output files on
+ * the device are never touched.
+ */
+sealed interface OperationHistoryDeletionConfirmation {
+    val inProgress: Boolean
+
+    data class DeleteEntry(
+        val id: Long,
+        val displayName: String?,
+        override val inProgress: Boolean = false
+    ) : OperationHistoryDeletionConfirmation
+
+    data class ClearAll(
+        override val inProgress: Boolean = false
+    ) : OperationHistoryDeletionConfirmation
+}
+
+/** One-shot result of a delete/clear action, shown translated by the UI. */
+enum class OperationHistoryMessage {
+    DELETE_SUCCEEDED,
+    DELETE_FAILED,
+    CLEAR_SUCCEEDED,
+    CLEAR_FAILED
 }
 
 sealed interface OperationHistoryUiState {
@@ -84,8 +132,27 @@ class OperationHistoryViewModel @Inject constructor(
     private val _filter = MutableStateFlow(OperationHistoryFilter())
     val filter: StateFlow<OperationHistoryFilter> = _filter.asStateFlow()
 
+    private val _detailState =
+        MutableStateFlow<OperationHistoryDetailUiState?>(null)
+    /** Null means details are closed; list search/filter/scroll stay untouched. */
+    val detailState: StateFlow<OperationHistoryDetailUiState?> = _detailState.asStateFlow()
+
+    private val _deletionConfirmation =
+        MutableStateFlow<OperationHistoryDeletionConfirmation?>(null)
+    /** Null means no delete/clear confirmation is showing. */
+    val deletionConfirmation: StateFlow<OperationHistoryDeletionConfirmation?> =
+        _deletionConfirmation.asStateFlow()
+
+    private val _message = MutableStateFlow<OperationHistoryMessage?>(null)
+    val message: StateFlow<OperationHistoryMessage?> = _message.asStateFlow()
+
     private var collectJob: Job? = null
     private var searchJob: Job? = null
+    private var detailJob: Job? = null
+    private var detailId: Long? = null
+    private var mutationJob: Job? = null
+
+    private val isMutating: Boolean get() = mutationJob?.isActive == true
 
     init {
         observe()
@@ -151,6 +218,112 @@ class OperationHistoryViewModel @Inject constructor(
         observe()
     }
 
+    /** Loads one operation by id for the read-only details dialog. */
+    fun openDetails(id: Long) {
+        if (isMutating) return
+        detailId = id
+        detailJob?.cancel()
+        _detailState.value = OperationHistoryDetailUiState.Loading
+        detailJob = viewModelScope.launch {
+            _detailState.value = when (val result = repository.getEntryById(id)) {
+                is StorageResult.Success -> result.data?.let {
+                    OperationHistoryDetailUiState.Content(it.toDetail())
+                } ?: OperationHistoryDetailUiState.NotFound
+                is StorageResult.Failure -> OperationHistoryDetailUiState.Error
+            }
+        }
+    }
+
+    fun retryDetails() {
+        detailId?.let(::openDetails)
+    }
+
+    fun closeDetails() {
+        detailJob?.cancel()
+        detailId = null
+        _detailState.value = null
+    }
+
+    /** Asks to delete one history record; nothing is deleted until confirmed. */
+    fun requestDelete(item: OperationHistoryItem) {
+        if (isMutating || _deletionConfirmation.value != null) return
+        _deletionConfirmation.value =
+            OperationHistoryDeletionConfirmation.DeleteEntry(item.id, item.displayName)
+    }
+
+    /** Asks to clear the whole history; nothing is deleted until confirmed. */
+    fun requestClearAll() {
+        if (isMutating || _deletionConfirmation.value != null) return
+        _deletionConfirmation.value = OperationHistoryDeletionConfirmation.ClearAll()
+    }
+
+    /** Cancelling a confirmation never touches the database. */
+    fun cancelDeletion() {
+        if (isMutating) return
+        _deletionConfirmation.value = null
+    }
+
+    /**
+     * Executes the confirmed delete/clear exactly once: repeated taps and
+     * concurrent requests are ignored while a mutation is running. Only
+     * history records are removed; device files are never deleted. The
+     * database flow is the sole source of truth for the visible list:
+     * Room invalidation (browse) / the version signal (search) re-emits
+     * post-mutation data, including any entry inserted concurrently, so
+     * no optimistic UI update is applied here that could overwrite a
+     * fresher emission. During a pending debounce the debounced re-query
+     * reads post-delete data. Search text, filters and scroll position
+     * are preserved.
+     */
+    fun confirmDeletion() {
+        val confirmation = _deletionConfirmation.value ?: return
+        if (isMutating || confirmation.inProgress) return
+        _deletionConfirmation.value = when (confirmation) {
+            is OperationHistoryDeletionConfirmation.DeleteEntry ->
+                confirmation.copy(inProgress = true)
+            is OperationHistoryDeletionConfirmation.ClearAll ->
+                confirmation.copy(inProgress = true)
+        }
+        mutationJob = viewModelScope.launch {
+            val result = when (confirmation) {
+                is OperationHistoryDeletionConfirmation.DeleteEntry ->
+                    repository.deleteEntry(confirmation.id)
+                is OperationHistoryDeletionConfirmation.ClearAll ->
+                    repository.clearHistory()
+            }
+            _deletionConfirmation.value = null
+            when (result) {
+                is StorageResult.Success -> {
+                    if (confirmation is OperationHistoryDeletionConfirmation.ClearAll ||
+                        (confirmation is OperationHistoryDeletionConfirmation.DeleteEntry &&
+                            detailId == confirmation.id)
+                    ) {
+                        closeDetails()
+                    }
+                    _message.value = when (confirmation) {
+                        is OperationHistoryDeletionConfirmation.DeleteEntry ->
+                            OperationHistoryMessage.DELETE_SUCCEEDED
+                        is OperationHistoryDeletionConfirmation.ClearAll ->
+                            OperationHistoryMessage.CLEAR_SUCCEEDED
+                    }
+                }
+                is StorageResult.Failure -> {
+                    // List is left exactly as it was; user can retry.
+                    _message.value = when (confirmation) {
+                        is OperationHistoryDeletionConfirmation.DeleteEntry ->
+                            OperationHistoryMessage.DELETE_FAILED
+                        is OperationHistoryDeletionConfirmation.ClearAll ->
+                            OperationHistoryMessage.CLEAR_FAILED
+                    }
+                }
+            }
+        }
+    }
+
+    fun consumeMessage() {
+        _message.value = null
+    }
+
     private fun observe() {
         collectJob?.cancel()
         val activeFilter = _filter.value
@@ -186,6 +359,17 @@ class OperationHistoryViewModel @Inject constructor(
         const val SEARCH_DEBOUNCE_MS = 350L
     }
 }
+
+private fun OperationHistoryEntry.toDetail(): OperationHistoryDetail =
+    OperationHistoryDetail(
+        id = id,
+        operationType = operationType,
+        status = status,
+        createdAtEpochMs = createdAtEpochMs,
+        sourceName = extractOperationFileName(sourceUri),
+        outputName = extractOperationFileName(outputUri),
+        hasOutput = !outputUri.isNullOrBlank()
+    )
 
 private fun OperationHistoryEntry.toItem(): OperationHistoryItem = OperationHistoryItem(
     id = id,

@@ -887,6 +887,9 @@ class DocumentRepositoryTest {
             }
         }
 
+        override suspend fun getEntryById(id: Long): StorageResult<OperationHistoryEntry?> =
+            StorageResult.Success(entries.value.firstOrNull { it.id == id })
+
         override suspend fun recordOperation(
             operationType: OperationType,
             sourceUri: String,
