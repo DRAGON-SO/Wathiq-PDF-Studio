@@ -1,5 +1,8 @@
 package com.wathiq.pdfstudio.feature.organizer
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import android.graphics.Bitmap
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -17,6 +20,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -94,8 +98,10 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
@@ -105,11 +111,16 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.DialogWindowProvider
 import androidx.compose.ui.zIndex
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import com.wathiq.pdfstudio.core.common.preferences.AppLanguage
 import com.wathiq.pdfstudio.core.pdfium.PdfiumActorException
 import com.wathiq.pdfstudio.core.pdfium.PdfiumDocumentSession
@@ -530,6 +541,8 @@ private fun OrganizerScreenContent(
         plan.filter { it.selected }.map { it.sourceId }.distinct().size
     val layoutDirection =
         if (isArabic) LayoutDirection.Rtl else LayoutDirection.Ltr
+
+    SystemBarsHidden(hidden = gridFullscreen && previewKey == null)
 
     androidx.compose.runtime.CompositionLocalProvider(
         LocalLayoutDirection provides layoutDirection
@@ -1339,6 +1352,96 @@ private fun GuidanceNote(isArabic: Boolean) {
 }
 
 /**
+ * Page bitmap fitted by its *rotated* bounds, so 90/270-degree pages
+ * are scaled to fit instead of being clipped by a bare rotationZ.
+ * Optional [scale]/[offset] apply zoom/pan around the fitted box.
+ */
+@Composable
+private fun RotatedPageImage(
+    bitmap: Bitmap,
+    quarterTurns: Int,
+    contentDescription: String?,
+    modifier: Modifier = Modifier,
+    scale: Float = 1f,
+    offset: Offset = Offset.Zero
+) {
+    BoxWithConstraints(
+        modifier = modifier,
+        contentAlignment = Alignment.Center
+    ) {
+        val (fitW, fitH) = fittedRotatedSize(
+            maxWidth.value, maxHeight.value,
+            bitmap.width, bitmap.height, quarterTurns
+        )
+        if (fitW > 0f && fitH > 0f) {
+            val odd = ((quarterTurns % 4) + 4) % 4 % 2 == 1
+            Box(
+                modifier = Modifier
+                    .size(fitW.dp, fitH.dp)
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = offset.x
+                        translationY = offset.y
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = contentDescription,
+                    modifier = Modifier
+                        .size(
+                            if (odd) fitH.dp else fitW.dp,
+                            if (odd) fitW.dp else fitH.dp
+                        )
+                        .graphicsLayer {
+                            rotationZ = quarterTurns * 90f
+                        },
+                    contentScale = ContentScale.FillBounds
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Hides the system bars while [hidden] is true (full-screen grid or
+ * page preview) and always restores them when it turns false or the
+ * composable leaves composition. Works for the activity window and
+ * for a Dialog window. A swipe temporarily reveals the bars.
+ */
+@Composable
+private fun SystemBarsHidden(hidden: Boolean) {
+    val view = LocalView.current
+    DisposableEffect(hidden, view) {
+        if (!hidden || view.isInEditMode) {
+            return@DisposableEffect onDispose {}
+        }
+        val window = (view.parent as? DialogWindowProvider)?.window
+            ?: run {
+                var context: Context? = view.context
+                var activity: Activity? = null
+                while (context != null && activity == null) {
+                    activity = context as? Activity
+                    context = (context as? ContextWrapper)?.baseContext
+                }
+                activity?.window
+            }
+            ?: return@DisposableEffect onDispose {}
+        val controller = WindowCompat.getInsetsController(window, view)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat
+                .BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+        onDispose {
+            controller.show(WindowInsetsCompat.Type.systemBars())
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_DEFAULT
+        }
+    }
+}
+
+/**
  * Individual large preview of one planned page: previous/next,
  * pinch + button zoom, select and rotate for this page, its own
  * full-screen mode hiding the bars, and a clear close. Selection and
@@ -1382,10 +1485,33 @@ private fun PagePreviewDialog(
             )
         }.getOrNull()
     }
+    var containerSize by remember { mutableStateOf(IntSize.Zero) }
+    fun clamped(candidate: Offset, atScale: Float): Offset {
+        val bmp = bitmap ?: return Offset.Zero
+        val (fitW, fitH) = fittedRotatedSize(
+            containerSize.width.toFloat(),
+            containerSize.height.toFloat(),
+            bmp.width, bmp.height,
+            page.rotationDeltaQuarterTurns
+        )
+        val (x, y) = clampPanOffset(
+            candidate.x, candidate.y,
+            containerSize.width.toFloat(),
+            containerSize.height.toFloat(),
+            fitW, fitH, atScale
+        )
+        return Offset(x, y)
+    }
+    // Re-clamp when zooming out by button, rotating, or resizing.
+    LaunchedEffect(
+        scale, page.rotationDeltaQuarterTurns, containerSize, bitmap
+    ) {
+        offset = clamped(offset, scale)
+    }
     val transformState = rememberTransformableState {
             zoomChange, panChange, _ ->
         scale = (scale * zoomChange).coerceIn(1f, 4f)
-        offset = if (scale <= 1f) Offset.Zero else offset + panChange
+        offset = clamped(offset + panChange, scale)
     }
     Dialog(
         onDismissRequest = onClose,
@@ -1395,6 +1521,7 @@ private fun PagePreviewDialog(
         LocalLayoutDirection provides
             if (isArabic) LayoutDirection.Rtl else LayoutDirection.Ltr
       ) {
+        SystemBarsHidden(hidden = fullscreen)
         Surface(
             modifier = Modifier.fillMaxSize(),
             color = MaterialTheme.colorScheme.background
@@ -1499,26 +1626,22 @@ private fun PagePreviewDialog(
                 ) {
                     val bmp = bitmap
                     if (bmp != null) {
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
+                        RotatedPageImage(
+                            bitmap = bmp,
+                            quarterTurns =
+                                page.rotationDeltaQuarterTurns,
                             contentDescription = t(
                                 "معاينة صفحة ${page.pageIndex + 1} من " +
                                     "${source?.name ?: ""}",
                                 "Preview of page ${page.pageIndex + 1} " +
                                     "of ${source?.name ?: ""}"
                             ),
+                            scale = scale,
+                            offset = offset,
                             modifier = Modifier
                                 .fillMaxSize()
                                 .padding(10.dp)
-                                .graphicsLayer {
-                                    scaleX = scale
-                                    scaleY = scale
-                                    translationX = offset.x
-                                    translationY = offset.y
-                                    rotationZ =
-                                        page.rotationDeltaQuarterTurns * 90f
-                                },
-                            contentScale = ContentScale.Fit
+                                .onSizeChanged { containerSize = it }
                         )
                     } else {
                         CircularProgressIndicator(Modifier.size(36.dp))
@@ -1826,16 +1949,11 @@ private fun PageCell(
             ) {
                 val bmp = bitmap
                 if (bmp != null) {
-                    Image(
-                        bitmap = bmp.asImageBitmap(),
+                    RotatedPageImage(
+                        bitmap = bmp,
+                        quarterTurns = page.rotationDeltaQuarterTurns,
                         contentDescription = null,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                rotationZ =
-                                    page.rotationDeltaQuarterTurns * 90f
-                            },
-                        contentScale = ContentScale.Fit
+                        modifier = Modifier.fillMaxSize()
                     )
                 } else {
                     CircularProgressIndicator(Modifier.size(22.dp))

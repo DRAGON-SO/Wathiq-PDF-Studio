@@ -82,4 +82,46 @@ class PagePlanTest {
         assertEquals("وثيق-مستخرج.pdf", suggestedOutputName(null, "مستخرج"))
         assertEquals("ab-مدمج.pdf", suggestedOutputName("a/b.pdf", "مدمج"))
     }
+
+    @Test fun rotatedFitNeverClips() {
+        // Portrait A4-ish bitmap in a portrait cell, rotated 90/270:
+        // fitted bounds must stay inside the container on both axes.
+        for (turns in 0..3) {
+            val (w, h) = fittedRotatedSize(300f, 417f, 360, 509, turns)
+            assertTrue("turns=$turns w=$w", w <= 300f + 0.01f)
+            assertTrue("turns=$turns h=$h", h <= 417f + 0.01f)
+            // And it must actually fill one axis (a real fit).
+            assertTrue(
+                "turns=$turns w=$w h=$h",
+                w > 299f || h > 416f
+            )
+        }
+        // Landscape container, portrait page rotated 90 -> landscape fit.
+        val (w, h) = fittedRotatedSize(800f, 400f, 360, 509, 1)
+        assertTrue(w <= 800f && h <= 400f && h > 399f)
+        assertEquals(0f to 0f, fittedRotatedSize(0f, 400f, 360, 509, 1))
+    }
+
+    @Test fun panIsClampedToPageEdges() {
+        // Fitted 300x400 at 2x in a 300x400 container: max pan is
+        // half the overflow on each axis.
+        assertEquals(
+            150f to 200f,
+            clampPanOffset(9999f, 9999f, 300f, 400f, 300f, 400f, 2f)
+        )
+        assertEquals(
+            -150f to -200f,
+            clampPanOffset(-9999f, -9999f, 300f, 400f, 300f, 400f, 2f)
+        )
+        // At 1x the page fits: no pan at all.
+        assertEquals(
+            0f to 0f,
+            clampPanOffset(120f, -80f, 300f, 400f, 300f, 400f, 1f)
+        )
+        // Page narrower than container even when zoomed: X centred.
+        assertEquals(
+            0f to 100f,
+            clampPanOffset(500f, 500f, 400f, 400f, 200f, 400f, 1.5f)
+        )
+    }
 }

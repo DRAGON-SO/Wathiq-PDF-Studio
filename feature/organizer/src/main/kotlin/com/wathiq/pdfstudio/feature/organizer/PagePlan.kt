@@ -185,3 +185,56 @@ fun suggestedOutputName(baseName: String?, suffix: String): String {
     val stem = if (base.isEmpty()) "وثيق" else base
     return "$stem-$suffix.pdf"
 }
+
+/**
+ * Size (width, height) a page bitmap occupies after rotating it by
+ * [quarterTurns] and fitting the *rotated* bounds inside a container
+ * of [containerWidth] x [containerHeight], without clipping. For odd
+ * quarter turns (90/270) the bitmap's width/height swap before the
+ * fit, which is exactly what a bare `rotationZ` fails to do.
+ */
+fun fittedRotatedSize(
+    containerWidth: Float,
+    containerHeight: Float,
+    bitmapWidth: Int,
+    bitmapHeight: Int,
+    quarterTurns: Int
+): Pair<Float, Float> {
+    if (containerWidth <= 0f || containerHeight <= 0f ||
+        bitmapWidth <= 0 || bitmapHeight <= 0
+    ) {
+        return 0f to 0f
+    }
+    val odd = ((quarterTurns % 4) + 4) % 4 % 2 == 1
+    val rotatedWidth = if (odd) bitmapHeight else bitmapWidth
+    val rotatedHeight = if (odd) bitmapWidth else bitmapHeight
+    // Tiny shrink so float rounding can never push a bound past
+    // the container edge.
+    val scale = minOf(
+        containerWidth / rotatedWidth,
+        containerHeight / rotatedHeight
+    ) * 0.999999f
+    return rotatedWidth * scale to rotatedHeight * scale
+}
+
+/**
+ * Clamps a pan [offsetX]/[offsetY] so a fitted page of
+ * [fittedWidth] x [fittedHeight] shown at [scale] inside a container
+ * can never be dragged past its own edges: when the scaled page is
+ * no larger than the container on an axis, that axis stays centred.
+ */
+fun clampPanOffset(
+    offsetX: Float,
+    offsetY: Float,
+    containerWidth: Float,
+    containerHeight: Float,
+    fittedWidth: Float,
+    fittedHeight: Float,
+    scale: Float
+): Pair<Float, Float> {
+    val maxX = maxOf(0f, (fittedWidth * scale - containerWidth) / 2f)
+    val maxY = maxOf(0f, (fittedHeight * scale - containerHeight) / 2f)
+    fun Float.noNegativeZero() = if (this == 0f) 0f else this
+    return offsetX.coerceIn(-maxX, maxX).noNegativeZero() to
+        offsetY.coerceIn(-maxY, maxY).noNegativeZero()
+}
