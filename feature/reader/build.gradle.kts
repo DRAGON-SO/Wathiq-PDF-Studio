@@ -38,6 +38,9 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.androidx.documentfile)
     implementation(libs.kotlinx.coroutines.android)
+    // Gemini Nano on-device (AICore). minSdk 26 library; the app
+    // keeps minSdk 24 via manifest override and runtime SDK guards.
+    implementation("com.google.mlkit:genai-prompt:1.0.0")
 
     testImplementation(libs.junit)
 }

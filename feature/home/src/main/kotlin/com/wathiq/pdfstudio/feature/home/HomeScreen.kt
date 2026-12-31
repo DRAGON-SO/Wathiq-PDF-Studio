@@ -61,6 +61,7 @@ import com.wathiq.pdfstudio.core.storage.uri.toDocumentUri
 fun HomeScreen(
     language: AppLanguage,
     onOpenReader: (ManagedDocument?) -> Unit,
+    onOpenAssistant: () -> Unit,
     onOpenOrganizer: () -> Unit,
     onOpenCompress: () -> Unit,
     onOpenConvert: () -> Unit,
@@ -249,6 +250,7 @@ fun HomeScreen(
                             favoriteCount = uiState.favoriteCount,
                             folderCount = uiState.authorizedFolders.size,
                             onOpenReader = { onOpenReader(null) },
+                            onOpenAssistant = onOpenAssistant,
                             onOpenOrganizer = onOpenOrganizer,
                             onOpenCompress = onOpenCompress,
                             onOpenConvert = onOpenConvert,

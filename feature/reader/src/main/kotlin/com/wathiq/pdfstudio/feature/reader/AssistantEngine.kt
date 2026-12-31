@@ -117,8 +117,46 @@ private val STOP_WORDS = setOf(
     "please", "explain", "summarize", "summary", "tell", "me", "give"
 )
 
+/**
+ * Light Arabic/English stemming so "النباتات" matches "نبات" and
+ * "النباتات" matches "نبات": strip the definite
+ * article and common clitics/suffixes only when a real stem remains.
+ * Deliberately conservative — over-stemming merges unrelated words
+ * and would weaken the grounding gate.
+ */
+fun stemToken(token: String): String {
+    var t = token
+    if (t.any { it in '\u0600'..'\u06FF' }) {
+        for (prefix in listOf("وال", "فال", "بال", "كال", "لل", "ال")) {
+            if (t.startsWith(prefix) && t.length - prefix.length >= 3) {
+                t = t.substring(prefix.length)
+                break
+            }
+        }
+        if (t.length > 4 && (t[0] == 'و' || t[0] == 'ف')) t = t.substring(1)
+        for (suffix in listOf(
+            "هما", "كما", "ات", "ون", "ين", "ان", "ها", "هم", "هن",
+            "كم", "كن", "نا", "ني", "تي", "ته", "ه", "ي"
+        )) {
+            if (t.endsWith(suffix) && t.length - suffix.length >= 3) {
+                t = t.substring(0, t.length - suffix.length)
+                break
+            }
+        }
+        return t
+    }
+    if (t.length > 4 && t.endsWith("ies")) return t.dropLast(3) + "y"
+    for (suffix in listOf("ing", "edly", "ed", "es", "s")) {
+        if (t.endsWith(suffix) && t.length - suffix.length >= 3) {
+            return t.dropLast(suffix.length)
+        }
+    }
+    return t
+}
+
 internal fun contentTokens(raw: String): List<String> =
     tokenize(raw).filter { it.length > 1 && it !in STOP_WORDS }
+        .map(::stemToken).filter { it.length > 1 }
 
 // ---------------------------------------------------------------------
 // Document index: sentence passages + BM25
@@ -148,7 +186,8 @@ class DocumentIndex(
     private val surfaceForms: Map<String, String>
 
     fun surfaceForm(normalizedTerm: String): String =
-        surfaceForms[normalizedTerm] ?: normalizedTerm
+        surfaceForms[stemToken(normalizedTerm)]
+            ?: surfaceForms[normalizedTerm] ?: normalizedTerm
 
     /** Precomputed content-term set of a passage (no re-tokenising). */
     fun termSetOf(passage: Passage): Set<String> =
@@ -163,10 +202,35 @@ class DocumentIndex(
     val failedPageCount: Int get() = pages.count { it.source == AssistantPageSource.FAILED }
 
     init {
+        // Running headers/footers: a short line repeated on many pages
+        // is furniture, not content — it pollutes answers and summary.
+        val sortedPages = pages.sortedBy { it.pageIndex }
+        val linePageCounts = HashMap<String, Int>()
+        if (sortedPages.size >= 3) {
+            for (page in sortedPages) {
+                val seen = HashSet<String>()
+                for (line in cleanAssistantText(page.text).lines()) {
+                    val key = normalizeForSearch(line.trim())
+                    if (key.length in 3..90 && seen.add(key)) {
+                        linePageCounts[key] = (linePageCounts[key] ?: 0) + 1
+                    }
+                }
+            }
+        }
+        val furniture = linePageCounts.filterValues {
+            it >= 3 && it > sortedPages.size * 0.4
+        }.keys
         val built = ArrayList<Passage>()
         var order = 0
-        for (page in pages.sortedBy { it.pageIndex }) {
-            for (sentence in splitSentences(page.text)) {
+        for (page in sortedPages) {
+            val pageText = if (furniture.isEmpty()) {
+                page.text
+            } else {
+                cleanAssistantText(page.text).lines()
+                    .filter { normalizeForSearch(it.trim()) !in furniture }
+                    .joinToString("\n")
+            }
+            for (sentence in splitSentences(pageText)) {
                 if (sentence.length >= 3 && sentence.any { it.isLetter() }) {
                     built += Passage(page.pageIndex, sentence, order++)
                 }
@@ -199,7 +263,7 @@ class DocumentIndex(
         val wordRegex = Regex("[\\p{L}\\p{N}]+")
         for (passage in passages) {
             for (m in wordRegex.findAll(passage.text)) {
-                val key = normalizeForSearch(m.value)
+                val key = stemToken(normalizeForSearch(m.value))
                 if (key.length < 2) continue
                 val perSurface = surfaceCounts.getOrPut(key) { HashMap() }
                 perSurface[m.value] = (perSurface[m.value] ?: 0) + 1
@@ -274,27 +338,210 @@ class DocumentIndex(
     }
 }
 
-internal fun splitSentences(text: String): List<String> {
-    val cleaned = text.replace(Regex("[ \\t]+"), " ").trim()
-    if (cleaned.isEmpty()) return emptyList()
-    val parts = cleaned.split(Regex("(?<=[.!؟?؛\\n])\\s+|\\n{2,}"))
+private val ARABIC_COMMON = setOf(
+    "في", "من", "الى", "إلى", "على", "عن", "ان", "أن", "ما", "لا",
+    "هو", "هي", "هذا", "هذه", "التي", "الذي", "مع", "بعد", "قبل",
+    "عند", "بين", "كل", "اي", "أي", "كان", "يكون", "يتم", "تم",
+    "لدى", "لدي", "غير", "ذو", "ذات", "نحو", "حتى", "ثم", "او", "أو",
+    "اذا", "إذا", "كما", "لكن", "بل", "قد", "لقد", "لم", "لن", "هل"
+)
+
+/** Score how much a token list looks like logical-order Arabic. */
+private fun arabicOrderScore(tokens: List<String>): Int {
+    var score = 0
+    for (t in tokens) {
+        val w = t.trim('،', '.', '؛', ':', '؟', '?', '(', ')', '«', '»')
+        if (w in ARABIC_COMMON) score += 3
+        if (w.length > 3 && w.startsWith("ال")) score += 2
+        if (w.endsWith("ة") || w.endsWith("ات")) score += 1
+    }
+    return score
+}
+
+/**
+ * Some PDF producers store Arabic in visual order: each word's letters
+ * reversed and the word sequence reversed. Detect that per line by
+ * comparing common-word/article scores of the line as-is vs fully
+ * reversed, and only then un-reverse it. Logical text scores higher
+ * as-is and is left untouched.
+ */
+fun fixVisualOrderLine(line: String): String {
+    val tokens = line.split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (tokens.size < 3) return line
+    val arabicCount = tokens.count { t -> t.any { it in '\u0600'..'\u06FF' } }
+    if (arabicCount < tokens.size * 0.6) return line
+    val reversed = tokens.reversed().map { t ->
+        if (t.any { it in '\u0600'..'\u06FF' }) t.reversed() else t
+    }
+    return if (arabicOrderScore(reversed) > arabicOrderScore(tokens) + 2) {
+        reversed.joinToString(" ")
+    } else {
+        line
+    }
+}
+
+/**
+ * Display cleaning for extracted PDF text: NFKC folds presentation
+ * forms/ligatures, private-use/control/bidi marks and decorative
+ * symbol runs are dropped, spaced punctuation is rejoined, and
+ * visual-order Arabic lines are restored. Meaning-bearing symbols
+ * (%, °, +, =, /, parentheses, quotes) are kept.
+ */
+fun cleanAssistantText(raw: String): String {
+    // Protect science notation NFKC would mangle (x² -> x2).
+    var protectedText = raw
+    val superscripts = mapOf(
+        '⁰' to "^0", '¹' to "^1", '²' to "^2", '³' to "^3", '⁴' to "^4",
+        '⁵' to "^5", '⁶' to "^6", '⁷' to "^7", '⁸' to "^8", '⁹' to "^9",
+        '⁻' to "^-", '₀' to "_0", '₁' to "_1", '₂' to "_2", '₃' to "_3",
+        '₄' to "_4", '₅' to "_5", '₆' to "_6", '₇' to "_7", '₈' to "_8",
+        '₉' to "_9"
+    )
+    for ((from, to) in superscripts) {
+        protectedText = protectedText.replace(from.toString(), to)
+    }
+    protectedText = protectedText.replace(Regex("ـ{3,}"), " ____ ")
+    val nfkc = Normalizer.normalize(protectedText, Normalizer.Form.NFKC)
+    val out = StringBuilder(nfkc.length)
+    for (ch in nfkc) {
+        when {
+            ch == '\n' || ch == '\t' -> out.append(ch)
+            ch.code < 0x20 || ch.code in 0x7F..0x9F -> Unit
+            ch.code in 0xE000..0xF8FF -> Unit // private use (font glyphs)
+            ch.code in 0x200B..0x200F || ch.code in 0x202A..0x202E ||
+                ch.code == 0xFEFF || ch == '\u00AD' -> Unit
+            ch in "•▪▫◆◇■□●○★☆✦✧➤➢►◄▲▼�" -> out.append(' ')
+            ch == 'ـ' -> Unit // tatweel stretching
+            else -> out.append(ch)
+        }
+    }
+    var s = out.toString()
+    s = s.replace(Regex("([،؛؟!:])\\1+"), "$1")
+    s = s.replace(Regex("\\s+([،؛؟.!:%°)\\]])"), "$1")
+    s = s.replace(Regex("([(\\[«])\\s+"), "$1")
+    s = s.replace(Regex("[ \\t]+"), " ")
+    return s.lines().joinToString("\n") {
+        fixLamAlefFragments(fixVisualOrderLine(it.trim()))
+    }
+        .replace(Regex("\n{3,}"), "\n\n").trim()
+}
+
+/**
+ * Repairs lam-alef/shadda fragmentation seen in real Arabic PDFs:
+ * standalone "ال" is extracted "لا" (the article never stands alone),
+ * "إىل/عىل" is "إلى/على", "األول" is "الأول", and a word split after
+ * a shadda ("كّم ات") is rejoined.
+ */
+fun fixLamAlefFragments(line: String): String {
+    val tokens = line.split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (tokens.isEmpty()) return line
     val out = ArrayList<String>()
-    for (part in parts) {
-        val s = part.replace("\n", " ").trim().trim('-', '•', '*', ' ')
-        if (s.isEmpty()) continue
-        if (s.length <= 600) out += s
-        else {
-            // Long block: chunk on commas / fixed windows so retrieval
-            // and citations stay precise.
-            var rest = s
-            while (rest.length > 600) {
-                var cut = rest.lastIndexOf('،', 600)
-                if (cut < 200) cut = rest.lastIndexOf(',', 600)
-                if (cut < 200) cut = 600
-                out += rest.substring(0, cut + 1).trim()
-                rest = rest.substring(cut + 1).trim()
+    var i = 0
+    while (i < tokens.size) {
+        var token = tokens[i]
+        // Word split after a diacritic/shadda: join the next fragment.
+        while (i + 1 < tokens.size &&
+            token.isNotEmpty() &&
+            (token.last().code == 0x0651 ||
+                (token.length <= 3 &&
+                    token.any { it.code == 0x0651 })) &&
+            tokens[i + 1].length <= 3 &&
+            tokens[i + 1].any { it in '\u0600'..'\u06FF' }
+        ) {
+            // Extraction often puts the shadda before its letter
+            // ("كّم"); restore letter+shadda order when joining.
+            if (token.length == 3 && token[1].code == 0x0651) {
+                token = "" + token[0] + token[2] + token[1]
             }
-            if (rest.isNotEmpty()) out += rest
+            token += tokens[i + 1]
+            i++
+        }
+        val nextToken = tokens.getOrNull(i + 1)
+        token = when {
+            // Standalone extracted "ال" is "لا" only before a verb-like
+            // word; "ال التعريف" in a grammar lesson stays untouched.
+            token == "ال" && nextToken != null &&
+                !nextToken.startsWith("ال") &&
+                nextToken.length >= 3 &&
+                nextToken.first() in "يتنأ" -> "لا"
+            token.startsWith("األ") -> "الأ" + token.substring(3)
+            token.startsWith("اإل") -> "الإ" + token.substring(3)
+            token.startsWith("اال") && token.length > 3 ->
+                "الا" + token.substring(3)
+            token.endsWith("ىل") && token.length >= 3 ->
+                token.dropLast(2) + "لى"
+            else -> token
+        }
+        out += token
+        i++
+    }
+    return out.joinToString(" ")
+}
+
+/** True for lines that are only a page number / folio decoration. */
+fun isFolioLine(line: String): Boolean {
+    val t = line.trim().trim('-', '–', '—', '|', ' ')
+    if (t.isEmpty()) return true
+    if (t.all { it.isDigit() || it in '٠'..'٩' }) return true
+    return Regex("^(صفحه|صفحة|page)\\s*\\d+$", RegexOption.IGNORE_CASE)
+        .matches(normalizeForSearch(t))
+}
+
+internal fun splitSentences(text: String): List<String> {
+    val cleaned = cleanAssistantText(text)
+    if (cleaned.isEmpty()) return emptyList()
+    // Join wrapped lines into paragraphs first: a line that does not
+    // end a sentence continues on the next line, so answers quote
+    // whole sentences instead of chopped line fragments.
+    val paragraphs = ArrayList<String>()
+    val current = StringBuilder()
+    fun flush() {
+        if (current.isNotBlank()) paragraphs += current.toString().trim()
+        current.clear()
+    }
+    for (rawLine in cleaned.lines()) {
+        val line = rawLine.trim()
+            .removePrefix("- ").removePrefix("* ").trim()
+        if (line.isEmpty() || isFolioLine(line)) {
+            flush()
+            continue
+        }
+        if (current.isEmpty()) {
+            current.append(line)
+        } else if (current.last() == '-') {
+            current.deleteCharAt(current.length - 1).append(line)
+        } else {
+            current.append(' ').append(line)
+        }
+        if (line.last() in ".!؟?؛:") flush()
+    }
+    flush()
+    val out = ArrayList<String>()
+    for (paragraph in paragraphs) {
+        val parts = paragraph.split(Regex("(?<=[.!؟?؛])\\s+"))
+        for (part in parts) {
+            val s = part.trim().removePrefix("- ").removePrefix("* ")
+                .trim()
+            if (s.isEmpty()) continue
+            // Drop symbol-dominated fragments (table borders, rulers).
+            val letters = s.count { it.isLetter() }
+            val meaningful = s.count { it.isLetterOrDigit() }
+            if (meaningful < 3 ||
+                meaningful.toDouble() / s.length < 0.45
+            ) continue
+            if (s.length <= 600) {
+                out += s
+            } else {
+                var rest = s
+                while (rest.length > 600) {
+                    var cut = rest.lastIndexOf('،', 600)
+                    if (cut < 200) cut = rest.lastIndexOf(',', 600)
+                    if (cut < 200) cut = 600
+                    out += rest.substring(0, cut + 1).trim()
+                    rest = rest.substring(cut + 1).trim()
+                }
+                if (rest.isNotEmpty()) out += rest
+            }
         }
     }
     return out
@@ -678,24 +925,114 @@ object AssistantEngine {
         }
     }
 
+    /**
+     * Passages that may be sent to an optional generative provider:
+     * only grounded retrieval hits, capped, never the whole document.
+     * Empty means the local no-answer path must be used instead.
+     */
+    fun groundedContext(
+        index: DocumentIndex,
+        question: String,
+        limit: Int = 6
+    ): List<Passage> {
+        val hits = index.retrieve(question, limit = 10)
+        if (!isGrounded(hits, question)) return emptyList()
+        // Generative routing is stricter: the rarest query term (the
+        // key entity) must appear in the top passage, so a model is
+        // never handed passages about a different entity to complete.
+        val terms = contentTokens(question).distinct()
+        val rarest = terms.maxByOrNull { index.idf(it) }
+        if (rarest != null &&
+            rarest !in index.termSetOf(hits.first().first)
+        ) {
+            return emptyList()
+        }
+        return groundedHits(index, hits, question)
+            .take(limit).map { it.first }
+    }
+
+    /** Summary/quiz/extraction/compare stay local and deterministic. */
+    fun isGenerativeCandidate(request: String): Boolean {
+        val tokens = intentTokens(request)
+        return !(
+            tokens.hasStem("لخص", "تلخيص", "ملخص", "اختصر", "summar") ||
+                tokens.hasAny("قارن", "مقارنة", "compare", "استخرج", "extract") ||
+                tokens.hasStem("أسئلة", "اختبار", "امتحان", "quiz")
+            )
+    }
+
     // ---------------- Ask / explain ----------------
+
+    /**
+     * Coherent grounded composition: the strongest full sentence leads
+     * as the direct answer, then distinct supporting sentences follow
+     * in document order — never a pile of chopped, overlapping quotes.
+     * Near-duplicates (token overlap > 0.8) are dropped.
+     */
+    internal fun composeGrounded(
+        index: DocumentIndex,
+        hits: List<Pair<Passage, Double>>,
+        arabic: Boolean,
+        leadAr: String,
+        leadEn: String
+    ): AssistantAnswer {
+        val chosen = ArrayList<Pair<Passage, Double>>()
+        for (hit in hits) {
+            if (chosen.size >= 4) break
+            val terms = index.termSetOf(hit.first)
+            val duplicate = chosen.any { (other, _) ->
+                val otherTerms = index.termSetOf(other)
+                val union = (terms union otherTerms).size
+                union > 0 &&
+                    (terms intersect otherTerms).size.toDouble() / union > 0.8
+            }
+            if (!duplicate) chosen += hit
+        }
+        val lead = chosen.first().first
+        val support = chosen.drop(1).map { it.first }.sortedBy { it.order }
+        fun sentence(text: String): String {
+            val t = text.trim()
+            return if (t.isEmpty() || t.last() in ".!؟?") t else "$t."
+        }
+        val text = buildString {
+            append(if (arabic) leadAr else leadEn)
+            append("\n")
+            append(sentence(lead.text))
+            append(" [").append(pageLabel(lead.pageIndex, arabic)).append("]")
+            if (support.isNotEmpty()) {
+                append("\n\n")
+                append(
+                    if (arabic) "تفاصيل داعمة من المستند:"
+                    else "Supporting detail from the document:"
+                )
+                for (p in support) {
+                    append("\n• ").append(sentence(p.text))
+                    append(" [").append(pageLabel(p.pageIndex, arabic))
+                    append("]")
+                }
+            }
+        }
+        return AssistantAnswer(
+            text = text,
+            citations = chosen.map {
+                AssistantCitation(it.first.pageIndex, it.first.text)
+            }
+        )
+    }
 
     fun answerQuestion(
         index: DocumentIndex,
         question: String,
         arabic: Boolean
     ): AssistantAnswer {
-        val hits = index.retrieve(question, limit = 4)
+        val hits = index.retrieve(question, limit = 8)
         if (!isGrounded(hits, question)) return noAnswer(arabic)
-        val top = groundedHits(index, hits, question).take(3)
+        val top = groundedHits(index, hits, question)
         if (top.isEmpty()) return noAnswer(arabic)
-        val intro = if (arabic) "بحسب نص المستند:" else "According to the document:"
-        val body = top.joinToString("\n\n") { (p, _) ->
-            "• ${p.text} [${pageLabel(p.pageIndex, arabic)}]"
-        }
-        return AssistantAnswer(
-            text = "$intro\n$body",
-            citations = top.map { AssistantCitation(it.first.pageIndex, it.first.text) }
+        return composeGrounded(
+            index, top, arabic,
+            "الإجابة من نص المستند:",
+            "Answer from the document text:"
         )
     }
 
@@ -717,18 +1054,11 @@ object AssistantEngine {
                     normalizeForSearch(p.text).contains(normalizeForSearch(it))
                 }
             ) 0.8 else 0.0
-        }.take(3)
-        val intro = if (arabic) {
-            "شرح «$query» كما ورد في المستند:"
-        } else {
+        }
+        return composeGrounded(
+            index, ranked, arabic,
+            "شرح «$query» كما ورد في المستند:",
             "Explaining \"$query\" as stated in the document:"
-        }
-        val body = ranked.joinToString("\n\n") { (p, _) ->
-            "• ${p.text} [${pageLabel(p.pageIndex, arabic)}]"
-        }
-        return AssistantAnswer(
-            text = "$intro\n$body",
-            citations = ranked.map { AssistantCitation(it.first.pageIndex, it.first.text) }
         )
     }
 
@@ -1194,7 +1524,9 @@ object AssistantEngine {
         // Blank the first surface word whose normalised form matches.
         val wordRegex = Regex("[\\p{L}\\p{N}]+")
         val match = wordRegex.findAll(sentence)
-            .firstOrNull { normalizeForSearch(it.value) == normalizedTerm }
+            .firstOrNull {
+                stemToken(normalizeForSearch(it.value)) == normalizedTerm
+            }
             ?: return sentence
         return sentence.replaceRange(match.range, "＿＿＿＿")
     }

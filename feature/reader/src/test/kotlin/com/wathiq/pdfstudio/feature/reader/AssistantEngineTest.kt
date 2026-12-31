@@ -595,4 +595,125 @@ class AssistantEngineTest {
         )
         assertTrue(AssistantEngine.isValidCalendarDate(29, 2, 2024))
     }
+
+    @Test
+    fun `cleaning removes symbols joins wrapped lines and folios`() {
+        val doc = DocumentIndex(
+            listOf(
+                AssistantPageText(
+                    0,
+                    "وثيق PDF\n" +
+                        "◆◆ التمثيل الضوئي عملية تصنع فيها النباتات\n" +
+                        "غذاءها باستخدام ضوء الشمس والماء .\n" +
+                        "12\n" +
+                        "ينتج عنها الأكسجين والجلوكوز بنسبة 85 % .",
+                    AssistantPageSource.TEXT_LAYER
+                )
+            )
+        )
+        val answer = AssistantEngine.respond(
+            doc, "كيف تصنع النباتات غذاءها؟", true
+        )
+        assertFalse(answer.noAnswer)
+        assertTrue(answer.text.contains("النباتات غذاءها"))
+        assertFalse(answer.text.contains("◆"))
+        assertFalse(answer.text.contains("85 %"))
+    }
+
+    @Test
+    fun `visual order arabic line is restored`() {
+        // Visual-order storage: word sequence and letters reversed.
+        val logical = "التمثيل الضوئي عملية مهمة في حياة النبات"
+        val visual = logical.split(" ").reversed()
+            .joinToString(" ") { it.reversed() }
+        assertEquals(logical, fixVisualOrderLine(visual))
+        assertEquals(logical, fixVisualOrderLine(logical))
+    }
+
+    @Test
+    fun `stemming matches inflected arabic forms`() {
+        assertEquals(stemToken("النباتات"), stemToken("نبات"))
+        val doc = DocumentIndex(
+            listOf(
+                AssistantPageText(
+                    0,
+                    "تحتاج النباتات إلى ضوء الشمس لتصنع غذاءها وتنمو.",
+                    AssistantPageSource.TEXT_LAYER
+                )
+            )
+        )
+        val answer = AssistantEngine.respond(
+            doc, "ما علاقة ضوء الشمس بالنبات؟", true
+        )
+        assertFalse(answer.noAnswer)
+    }
+
+    @Test
+    fun `lam alef and shadda fragmentation repaired`() {
+        assertEquals(
+            "لا يحرر الضوء إلكترونات إلى الخارج",
+            fixLamAlefFragments("ال يحرر الضوء إلكترونات إىل الخارج")
+        )
+        assertEquals("الأول", fixLamAlefFragments("األول"))
+        assertEquals("كمّات", fixLamAlefFragments("كّم ات"))
+    }
+
+    @Test
+    fun `real arabic pdf bidi garbage cleaned and answered`() {
+        // Shape of extraction from a real Arabic lesson PDF: bidi
+        // controls around every run, lam-alef fragmentation.
+        val raw = "\u202Bالفكرة الرئيسة : الضوء إشعاع كهرومغناطيسي\u202C\n" +
+            "\u202Bله طبيعة ثنائية : موجية وجسيمية معاً .\u202C\n" +
+            "\u202Bال يحرر الضوء الأحمر إلكترونات إىل الخارج .\u202C"
+        val doc = DocumentIndex(
+            listOf(AssistantPageText(0, raw, AssistantPageSource.TEXT_LAYER))
+        )
+        val answer = AssistantEngine.respond(
+            doc, "ما طبيعة الضوء؟", true
+        )
+        assertFalse(answer.noAnswer)
+        assertTrue(answer.text.contains("موجية وجسيمية"))
+        assertFalse(answer.text.contains("\u202B"))
+        assertTrue(
+            doc.passages.any { it.text.contains("لا يحرر") }
+        )
+    }
+
+    @Test
+    fun `vocalized arabic and signs and symbols preserved`() {
+        assertEquals("فِي بيت", fixLamAlefFragments("فِي بيت"))
+        assertEquals("كَانَ فِي", fixLamAlefFragments("كَانَ فِي"))
+        assertEquals("ال التعريف", fixLamAlefFragments("ال التعريف"))
+        val doc = DocumentIndex(
+            listOf(
+                AssistantPageText(
+                    0,
+                    "درجة الحرارة -5 درجات مئوية في الشتاء القارس.\n" +
+                        "الإجابة الصحيحة ✓ والخاطئة ✗ في مفتاح التصحيح.\n" +
+                        "مساحة المربع x² وحجمه x³ في الهندسة.",
+                    AssistantPageSource.TEXT_LAYER
+                )
+            )
+        )
+        assertTrue(doc.passages.any { it.text.contains("-5") })
+        assertTrue(doc.passages.any { it.text.contains("✓") })
+        assertTrue(doc.passages.any { it.text.contains("x^2") })
+    }
+
+    @Test
+    fun `repeated headers are not quoted as content`() {
+        val pages = (0..3).map { i ->
+            AssistantPageText(
+                i,
+                "مدرسة التطوير الأهلية\n" +
+                    "محتوى الصفحة رقم ${i + 1} عن الكيمياء والذرات " +
+                    "والإلكترونات في المستويات المختلفة للطاقة.",
+                AssistantPageSource.TEXT_LAYER
+            )
+        }
+        val doc = DocumentIndex(pages)
+        assertTrue(
+            doc.passages.none { it.text.contains("مدرسة التطوير") }
+        )
+    }
 }

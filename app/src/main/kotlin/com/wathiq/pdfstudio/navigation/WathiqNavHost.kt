@@ -136,7 +136,7 @@ import kotlinx.coroutines.launch
 
 object WathiqRoutes {
     const val HOME = "home"
-    const val READER = "reader?uri={uri}&name={name}"
+    const val READER = "reader?uri={uri}&name={name}&assistant={assistant}"
     const val READER_BASE = "reader"
     const val ORGANIZER = "organizer"
     const val COMPRESS = "compress"
@@ -384,6 +384,11 @@ fun WathiqNavHost(language: AppLanguage, updateManager: UpdateManager) {
                                     ) { launchSingleTop = true }
                                 }
                             },
+                            onOpenAssistant = {
+                                navController.navigate(
+                                    "${WathiqRoutes.READER_BASE}?assistant=true"
+                                ) { launchSingleTop = true }
+                            },
                             onOpenOrganizer = { navController.navigate(WathiqRoutes.ORGANIZER) { launchSingleTop = true } },
                             onOpenCompress = { navController.navigate(WathiqRoutes.COMPRESS) { launchSingleTop = true } },
                             onOpenConvert = { navController.navigate(WathiqRoutes.CONVERT) { launchSingleTop = true } },
@@ -405,12 +410,18 @@ fun WathiqNavHost(language: AppLanguage, updateManager: UpdateManager) {
                                 type = NavType.StringType
                                 nullable = true
                                 defaultValue = null
+                            },
+                            navArgument("assistant") {
+                                type = NavType.BoolType
+                                defaultValue = false
                             }
                         )
                     ) { entry ->
                         // navigation-compose already URL-decodes argument values.
                         val uriArg = entry.arguments?.getString("uri")
                         val nameArg = entry.arguments?.getString("name")
+                        val assistantArg =
+                            entry.arguments?.getBoolean("assistant") ?: false
                         ReaderScreen(
                             language = language,
                             onNavigateBack = {
@@ -425,7 +436,8 @@ fun WathiqNavHost(language: AppLanguage, updateManager: UpdateManager) {
                                 }
                             },
                             initialDocumentUri = uriArg,
-                            initialDisplayName = nameArg
+                            initialDisplayName = nameArg,
+                            openAssistantInitially = assistantArg
                         )
                     }
                     composable(WathiqRoutes.ORGANIZER) {

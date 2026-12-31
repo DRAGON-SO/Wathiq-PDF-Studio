@@ -30,6 +30,7 @@ import androidx.compose.material.icons.automirrored.filled.CallMerge
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Sort
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.CreateNewFolder
@@ -132,7 +133,8 @@ private data class HomeToolSpec(
     val icon: ImageVector,
     val title: String,
     val subtitle: String,
-    val onClick: () -> Unit
+    val onClick: () -> Unit,
+    val featuredAi: Boolean = false
 )
 
 /**
@@ -157,6 +159,7 @@ internal fun WorkspaceQuickActions(
     favoriteCount: Int,
     folderCount: Int,
     onOpenReader: () -> Unit,
+    onOpenAssistant: () -> Unit,
     onOpenOrganizer: () -> Unit,
     onOpenCompress: () -> Unit,
     onOpenConvert: () -> Unit,
@@ -197,6 +200,17 @@ internal fun WorkspaceQuickActions(
                     title = if (isArabic) "قارئ PDF" else "PDF Reader",
                     subtitle = if (isArabic) "اقرأ وتصفّح" else "Read & browse",
                     onClick = onOpenReader
+                ),
+                HomeToolSpec(
+                    icon = Icons.Default.AutoAwesome,
+                    title = "Wathiq AI",
+                    subtitle = if (isArabic) {
+                        "اسأل مستندك"
+                    } else {
+                        "Ask your document"
+                    },
+                    onClick = onOpenAssistant,
+                    featuredAi = true
                 ),
                 HomeToolSpec(
                     icon = Icons.Default.DocumentScanner,
@@ -261,17 +275,40 @@ internal fun WorkspaceQuickActions(
                     maxOf(112.dp, (88.dp * fontScale) + 24.dp)
                 }
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    // Reader is the primary full-width card; the other
-                    // six tools then form complete uniform rows on
-                    // phones (2 columns) and wide screens (3), with no
-                    // lone Translate card or blank grid cell.
-                    CompactToolCard(
-                        tool = tools.first(),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(cardHeight)
-                    )
-                    tools.drop(1).chunked(columns).forEach { rowTools ->
+                    // Reader and Wathiq AI are the two primary tools and
+                    // always share the first row side by side (stacked
+                    // only in the one-column layout), so the assistant
+                    // is visible immediately. The remaining six tools
+                    // then form complete uniform rows on phones
+                    // (2 columns) and wide screens (3), with no lone
+                    // Translate card or blank grid cell.
+                    if (columns == 1) {
+                        tools.take(2).forEach { tool ->
+                            CompactToolCard(
+                                tool = tool,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(cardHeight)
+                            )
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(cardHeight),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            tools.take(2).forEach { tool ->
+                                CompactToolCard(
+                                    tool = tool,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                )
+                            }
+                        }
+                    }
+                    tools.drop(2).chunked(columns).forEach { rowTools ->
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -575,6 +612,7 @@ private fun CompactToolCard(
     // hero and primary actions. The card is one merged accessibility
     // node ("title, subtitle", button role from the clickable card).
     val accent = turquoiseOnSurface()
+    val featured = tool.featuredAi
     OutlinedCard(
         onClick = tool.onClick,
         modifier = modifier
@@ -583,9 +621,25 @@ private fun CompactToolCard(
             },
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.outlinedCardColors(
-            containerColor = MaterialTheme.colorScheme.surface
+            containerColor = if (featured) {
+                WathiqPalette.Navy800
+            } else {
+                MaterialTheme.colorScheme.surface
+            },
+            contentColor = if (featured) {
+                Color.White
+            } else {
+                MaterialTheme.colorScheme.onSurface
+            }
         ),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        border = BorderStroke(
+            width = if (featured) 1.5.dp else 1.dp,
+            color = if (featured) {
+                WathiqPalette.Turquoise500
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            }
+        )
     ) {
         Row(
             modifier = Modifier
@@ -596,17 +650,40 @@ private fun CompactToolCard(
         ) {
             Box(
                 modifier = Modifier
-                    .size(42.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(accent.copy(alpha = 0.13f)),
+                    .size(if (featured) 54.dp else 42.dp)
+                    .clip(RoundedCornerShape(if (featured) 16.dp else 12.dp))
+                    .background(
+                        if (featured) {
+                            WathiqPalette.Turquoise500
+                        } else {
+                            accent.copy(alpha = 0.13f)
+                        }
+                    ),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = tool.icon,
                     contentDescription = null,
-                    tint = accent,
-                    modifier = Modifier.size(22.dp)
+                    tint = if (featured) WathiqPalette.Navy900 else accent,
+                    modifier = Modifier.size(if (featured) 32.dp else 22.dp)
                 )
+                if (featured) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(WathiqPalette.Navy900)
+                            .padding(horizontal = 4.dp, vertical = 1.dp)
+                    ) {
+                        Text(
+                            text = "AI",
+                            color = Color.White,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.ExtraBold,
+                            maxLines = 1
+                        )
+                    }
+                }
             }
             Column(modifier = Modifier.weight(1f)) {
                 // Reserved line counts keep every title/subtitle pair
@@ -622,7 +699,11 @@ private fun CompactToolCard(
                 Text(
                     text = tool.subtitle,
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (featured) {
+                        Color.White.copy(alpha = 0.88f)
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                     minLines = 2,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis

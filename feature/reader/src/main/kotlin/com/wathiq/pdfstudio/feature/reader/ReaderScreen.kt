@@ -94,6 +94,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -519,7 +520,8 @@ fun ReaderScreen(
     language: AppLanguage,
     onNavigateBack: () -> Unit,
     initialDocumentUri: String? = null,
-    initialDisplayName: String? = null
+    initialDisplayName: String? = null,
+    openAssistantInitially: Boolean = false
 ) {
     val isArabic = language != AppLanguage.ENGLISH
     val strings = remember(isArabic) { ReaderStrings(isArabic) }
@@ -581,6 +583,13 @@ fun ReaderScreen(
     // Wathiq AI panel: an overlay inside the reader (never a separate
     // destination) so the PDFium session/password state survives it.
     var assistantOpen by remember(session) { mutableStateOf(false) }
+    // One-shot Home-card intent, consumed when the first document in
+    // this reader entry loads. Saveable + consumed (not the raw route
+    // argument) so saved/restored reader state and later documents in
+    // the same entry never reopen the assistant unasked.
+    var assistantPending by rememberSaveable {
+        mutableStateOf(openAssistantInitially)
+    }
     var overflowMenuOpen by remember(session) { mutableStateOf(false) }
     var searchQuery by remember(session) { mutableStateOf("") }
     var searchHits by remember(session) { mutableStateOf<List<ReaderSearchHit>>(emptyList()) }
@@ -1016,6 +1025,7 @@ fun ReaderScreen(
                 if (descriptor == null) {
                     if (generation == openGeneration[0]) {
                         errorMessage = strings.errorFor(PdfiumError.FILE_UNAVAILABLE)
+                        if (session == null) assistantPending = false
                     }
                     return@launch
                 }
@@ -1037,6 +1047,9 @@ fun ReaderScreen(
                             if (generation == openGeneration[0]) {
                                 errorMessage =
                                     strings.errorFor(PdfiumError.INVALID_OR_CORRUPTED)
+                                if (session == null) {
+                                    assistantPending = false
+                                }
                             }
                             return@launch
                         }
@@ -1100,6 +1113,7 @@ fun ReaderScreen(
                             pendingPasswordUri = null
                             passwordWasWrong = false
                             errorMessage = strings.errorFor(result.error)
+                            if (session == null) assistantPending = false
                         }
                     }
                 }
@@ -1107,8 +1121,10 @@ fun ReaderScreen(
                 throw e
             } catch (e: SecurityException) {
                 errorMessage = strings.errorFor(PdfiumError.FILE_UNAVAILABLE)
+                if (session == null) assistantPending = false
             } catch (e: Exception) {
                 errorMessage = strings.errorFor(PdfiumError.UNKNOWN)
+                if (session == null) assistantPending = false
             } finally {
                 if (generation == openGeneration[0]) isOpening = false
             }
@@ -1139,6 +1155,31 @@ fun ReaderScreen(
                 // grant is still enough to open the document now.
             }
             openDocument(uri, password = null)
+        } else if (session == null) {
+            // Cancelling the first pick disarms the one-shot assistant
+            // intent: a later manual pick is a plain reader entry.
+            assistantPending = false
+        }
+    }
+
+    // Entry from the Home "Wathiq AI" card: choose the PDF first, then
+    // the one-shot assistant intent opens the panel over the loaded
+    // document and is consumed. Saveable so rotation while the picker
+    // is up cannot relaunch it.
+    var assistantPickerLaunched by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(assistantPending, session, pageCount) {
+        if (assistantPending && session != null && pageCount > 0) {
+            assistantPending = false
+            assistantOpen = true
+        }
+    }
+    LaunchedEffect(assistantPending, initialDocumentUri) {
+        if (assistantPending &&
+            initialDocumentUri.isNullOrBlank() &&
+            !assistantPickerLaunched
+        ) {
+            assistantPickerLaunched = true
+            openDocumentLauncher.launch(arrayOf("application/pdf"))
         }
     }
 
@@ -2821,6 +2862,7 @@ fun ReaderScreen(
                 if (!isOpening) {
                     pendingPasswordUri = null
                     passwordWasWrong = false
+                    if (session == null) assistantPending = false
                 }
             },
             icon = {
@@ -2873,6 +2915,7 @@ fun ReaderScreen(
                         passwordInput = ""
                         pendingPasswordUri = null
                         passwordWasWrong = false
+                        if (session == null) assistantPending = false
                     },
                     enabled = !isOpening
                 ) {

@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
 
     <!-- In-app update check/download (see docs/UPDATE_RELEASE.md).
          The engine needs INTERNET only and never queries connectivity
@@ -20,6 +21,27 @@
     <uses-feature
         android:name="android.hardware.camera.autofocus"
         android:required="false" />
+    <!-- Wathiq AI voice questions. Requested at runtime only when the
+         user taps the microphone; typing always works without it. -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-feature
+        android:name="android.hardware.microphone"
+        android:required="false" />
+    <!-- Package visibility for the device speech-recognition service
+         and text-to-speech engine used by Wathiq AI voice. -->
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
+
+    <!-- ML Kit GenAI (Gemini Nano) declares minSdk 26; Wathiq keeps
+         minSdk 24 and guards every Nano call with an SDK check, so
+         older devices simply use the local assistant. -->
+    <uses-sdk tools:overrideLibrary="com.google.mlkit.genai.prompt,com.google.mlkit.genai.common,com.google.mlkit.genai.schema" />
 
     <application
         android:name=".WathiqApplication"
