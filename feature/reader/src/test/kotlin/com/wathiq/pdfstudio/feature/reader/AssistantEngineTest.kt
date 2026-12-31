@@ -782,4 +782,100 @@ class AssistantEngineTest {
             doc.passages.none { it.text.contains("مدرسة التطوير") }
         )
     }
+
+    @Test
+    fun `garbled arabic page is rejected not summarised`() {
+        // Shape of Salman's screenshot: spaced single letters,
+        // replacement glyphs and reversed fragments.
+        val garbled = "قـررت وزارة التعليـم تدريـ� س ه ذ ا ال ك ت " +
+            "ا ب وطب ع ه ع ل ى نفقتها العلوم أ ال�ف الثاني " +
+            "المتو�سط - الجزء الأول من المقرر ص أ قام بالت ليف " +
+            "والمراجعة فريق من المتخ �� ين طبعة 2026 - 1448 ص"
+        assertTrue(assessAssistantTextQuality(garbled).garbled)
+        val doc = DocumentIndex(
+            listOf(
+                AssistantPageText(0, garbled, AssistantPageSource.TEXT_LAYER),
+                AssistantPageText(1, "", AssistantPageSource.EMPTY)
+            ),
+            totalPageCount = 152
+        )
+        assertEquals(1, doc.garbledPageCount)
+        assertFalse(doc.hasText)
+        val answer = AssistantEngine.respond(doc, "لخص صفحة 1", true)
+        assertTrue(answer.noAnswer)
+        assertTrue(answer.text.contains("OCR"))
+        assertFalse(answer.text.contains("س ه ذ ا"))
+        assertTrue(answer.citations.isEmpty())
+    }
+
+    @Test
+    fun `valid arabic and short title pass quality gate`() {
+        val valid = "قررت وزارة التعليم تدريس هذا الكتاب على نفقتها " +
+            "في مادة العلوم للصف الثاني المتوسط، الجزء الأول من " +
+            "المقرر، وقام بالتأليف والمراجعة فريق من المتخصصين."
+        assertFalse(assessAssistantTextQuality(valid).garbled)
+        assertFalse(assessAssistantTextQuality("الكيمياء").garbled)
+        val doc = DocumentIndex(
+            listOf(AssistantPageText(0, valid, AssistantPageSource.TEXT_LAYER))
+        )
+        val answer = AssistantEngine.respond(doc, "لخص صفحة 1", true)
+        assertFalse(answer.noAnswer)
+        assertTrue(answer.citations.isNotEmpty())
+    }
+
+    @Test
+    fun `ocr page replaces garbled page in index`() {
+        val garbled = "س ه ذ ا ال ك ت ا ب � � ع ل ى ن ف ق ت ه ا " +
+            "ا ل ع ل و م � � ا ل ث ا ن ي ا ل م ت و س ط"
+        val ocr = "هذا الكتاب على نفقة وزارة التعليم في مادة " +
+            "العلوم للصف الثاني المتوسط الجزء الأول."
+        val doc = DocumentIndex(
+            listOf(
+                AssistantPageText(0, ocr, AssistantPageSource.OCR),
+                AssistantPageText(1, garbled, AssistantPageSource.TEXT_LAYER)
+            )
+        )
+        assertTrue(doc.hasText)
+        assertTrue(doc.passages.all { it.pageIndex == 0 })
+        val answer = AssistantEngine.respond(doc, "لخص صفحة 1", true)
+        assertFalse(answer.noAnswer)
+        assertTrue(answer.text.contains("وزارة التعليم"))
+    }
+
+    @Test
+    fun `ocr index codec round trips arabic pages`() {
+        val pages = mapOf(
+            0 to "هذا الكتاب على نفقة وزارة التعليم.",
+            151 to "الصفحة الأخيرة عن العلوم والطاقة."
+        )
+        assertEquals(pages, decodeAssistantOcrIndex(
+            encodeAssistantOcrIndex(pages)
+        ))
+        assertEquals(
+            emptyMap<Int, String>(),
+            decodeAssistantOcrIndex("corrupt")
+        )
+        val (w, h) = assistantOcrRenderSize(595f, 842f)
+        assertTrue(w in 2000..2600)
+        assertTrue(h in 3000..3700)
+    }
+
+    @Test
+    fun `pure spaced letters never become one giant word`() {
+        val spaced = "ه ذ ا ا ل ك ت ا ب ع ل ى ن ف ق ة و ز ا ر ة " +
+            "ا ل ت ع ل ي م ف ي م ا د ة ا ل ع ل و م ل ل ص ف " +
+            "ا ل ث ا ن ي ا ل م ت و س ط ا ل ج ز ء ا ل أ و ل"
+        assertTrue(assessAssistantTextQuality(spaced).garbled)
+        val repaired = repairAssistantArabicText(spaced)
+        assertTrue(
+            assessAssistantTextQuality(repaired).garbled ||
+                repaired.split(" ").size > 5
+        )
+        val doc = DocumentIndex(
+            listOf(
+                AssistantPageText(0, spaced, AssistantPageSource.TEXT_LAYER)
+            )
+        )
+        assertFalse(doc.hasText)
+    }
 }

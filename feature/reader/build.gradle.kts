@@ -41,6 +41,9 @@ dependencies {
     // Gemini Nano on-device (AICore). minSdk 26 library; the app
     // keeps minSdk 24 via manifest override and runtime SDK guards.
     implementation("com.google.mlkit:genai-prompt:1.0.0")
+    // Built-in OCR inside Wathiq AI for missing/garbled text layers;
+    // same engine/data as the OCR tool (assets ship via organizer).
+    implementation("cz.adaptech.tesseract4android:tesseract4android:4.9.0")
 
     testImplementation(libs.junit)
 }

@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -74,6 +75,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
@@ -216,16 +218,23 @@ internal fun classifyAssistantPage(
     if (extractionFailed) {
         return AssistantPageText(pageIndex, "", AssistantPageSource.FAILED)
     }
-    val usable = text.any { it.isLetterOrDigit() }
-    return AssistantPageText(
-        pageIndex = pageIndex,
-        text = if (usable) text else "",
-        source = if (usable) {
-            AssistantPageSource.TEXT_LAYER
-        } else {
-            AssistantPageSource.EMPTY
-        }
-    )
+    if (text.none { it.isLetterOrDigit() }) {
+        return AssistantPageText(pageIndex, "", AssistantPageSource.EMPTY)
+    }
+    // Broken encoding (symbols/fragmented letters) is not usable
+    // text: try repair, and if it still fails the quality gate the
+    // page is GARBLED and only OCR may replace it — never summarised.
+    val repaired = repairAssistantArabicText(text)
+    return if (assessAssistantTextQuality(repaired).garbled ||
+        assessAssistantTextQuality(text).garbled &&
+        assessAssistantTextQuality(repaired).score < 0.55
+    ) {
+        AssistantPageText(pageIndex, "", AssistantPageSource.GARBLED)
+    } else {
+        AssistantPageText(
+            pageIndex, repaired, AssistantPageSource.TEXT_LAYER
+        )
+    }
 }
 
 /**
@@ -381,7 +390,22 @@ internal fun AssistantPanel(
     var index by remember(session) { mutableStateOf<DocumentIndex?>(null) }
     var indexedPages by remember(session) { mutableIntStateOf(0) }
     var emptyPages by remember(session) { mutableIntStateOf(0) }
+    var garbledPages by remember(session) { mutableIntStateOf(0) }
     var failedPages by remember(session) { mutableIntStateOf(0) }
+    var collectedPages by remember(session) {
+        mutableStateOf<Map<Int, AssistantPageText>>(emptyMap())
+    }
+    var showOcrDialog by remember(session) { mutableStateOf(false) }
+    var ocrRunning by remember(session) { mutableStateOf(false) }
+    var ocrProgress by remember(session) { mutableStateOf("") }
+    var ocrNote by remember(session) { mutableStateOf<String?>(null) }
+    val ocrJob = remember(session) { arrayOfNulls<Job>(1) }
+    val ocrEngineRef = remember(session) {
+        arrayOfNulls<AssistantOcrEngine>(1)
+    }
+    val ocrStore = remember(context) {
+        AssistantOcrIndexStore(context.applicationContext)
+    }
     var prunedDocuments by remember(session) { mutableIntStateOf(0) }
     var indexing by remember(session) { mutableStateOf(true) }
     var indexCancelled by remember(session) { mutableStateOf(false) }
@@ -563,12 +587,40 @@ internal fun AssistantPanel(
         }
         val generation = AssistantIndexCache.store.begin(cacheKey)
         val cached = AssistantIndexCache.store.get(cacheKey)
+        // Saved OCR index (never for protected documents) replaces
+        // missing/garbled layers without re-recognising pages.
+        val savedOcr: Map<Int, String> = if (isPasswordProtected) {
+            emptyMap()
+        } else {
+            withContext(Dispatchers.IO) { ocrStore.load(documentKey) }
+        }
+        // Saved OCR never overrides a valid text layer: it only
+        // replaces cached pages already known empty/garbled, and is
+        // applied during extraction below when a fresh page turns
+        // out empty/garbled/failed.
         val resumed: Map<Int, AssistantPageText> =
-            cached?.collected ?: emptyMap()
-        if (resumed.size >= pageCount && cached?.index != null) {
+            (cached?.collected ?: emptyMap()).mapValues { (page, value) ->
+                val ocrText = savedOcr[page]
+                if (ocrText != null &&
+                    value.source != AssistantPageSource.TEXT_LAYER &&
+                    value.source != AssistantPageSource.OCR &&
+                    !assessAssistantTextQuality(ocrText).garbled
+                ) {
+                    AssistantPageText(page, ocrText, AssistantPageSource.OCR)
+                } else {
+                    value
+                }
+            }
+        if (resumed.size >= pageCount && cached?.index != null &&
+            savedOcr.isEmpty()
+        ) {
             index = cached.index
             indexedPages = resumed.size
             emptyPages = cached.emptyPages
+            garbledPages = resumed.values.count {
+                it.source == AssistantPageSource.GARBLED
+            }
+            collectedPages = resumed
             indexing = false
             return@LaunchedEffect
         }
@@ -578,10 +630,15 @@ internal fun AssistantPanel(
             var emptyCount = collected.values.count {
                 it.source == AssistantPageSource.EMPTY
             }
+            var garbledCount = collected.values.count {
+                it.source == AssistantPageSource.GARBLED
+            }
             var failedCount = 0
             if (collected.isNotEmpty()) {
                 indexedPages = collected.size
                 emptyPages = emptyCount
+                garbledPages = garbledCount
+                collectedPages = HashMap(collected)
                 index = withContext(Dispatchers.Default) {
                     DocumentIndex(collected.values.toList(), pageCount)
                 }
@@ -615,22 +672,37 @@ internal fun AssistantPanel(
                         extractionFailed = true
                         ""
                     }
-                    val classified = classifyAssistantPage(
+                    val rawClassified = classifyAssistantPage(
                         page, text, extractionFailed
                     )
+                    val savedText = savedOcr[page]
+                    val classified = if (savedText != null &&
+                        rawClassified.source !=
+                        AssistantPageSource.TEXT_LAYER &&
+                        !assessAssistantTextQuality(savedText).garbled
+                    ) {
+                        AssistantPageText(
+                            page, savedText, AssistantPageSource.OCR
+                        )
+                    } else {
+                        rawClassified
+                    }
                     collected[page] = classified
                     when (classified.source) {
                         AssistantPageSource.EMPTY -> emptyCount++
+                        AssistantPageSource.GARBLED -> garbledCount++
                         AssistantPageSource.FAILED -> failedCount++
                         else -> Unit
                     }
                     done++
                     indexedPages = done
                     emptyPages = emptyCount
+                    garbledPages = garbledCount
                     failedPages = failedCount
                     if (done >= nextRebuildAt || done == pageCount) {
                         nextRebuildAt = maxOf(nextRebuildAt * 2, done + 1)
                         val snapshot = collected.values.toList()
+                        collectedPages = HashMap(collected)
                         index = withContext(Dispatchers.Default) {
                             DocumentIndex(snapshot, pageCount)
                         }
@@ -646,6 +718,10 @@ internal fun AssistantPanel(
                 indexFailed = true
             } finally {
                 indexing = false
+                collectedPages = HashMap(collected)
+                emptyPages = emptyCount
+                garbledPages = garbledCount
+                failedPages = failedCount
                 // Cache progress (complete or partial, failed pages
                 // excluded for retry) — generation-guarded so a stale
                 // job cannot overwrite a newer document's entry, and
@@ -673,6 +749,151 @@ internal fun AssistantPanel(
     LaunchedEffect(messages.size, answering) {
         if (messages.isNotEmpty()) {
             listState.animateScrollToItem(messages.size - 1)
+        }
+    }
+
+    fun runAssistantOcr(pages: List<Int>) {
+        val targets = pages.distinct().filter { it in 0 until pageCount }
+            .sorted()
+        if (targets.isEmpty() || ocrRunning) return
+        ocrRunning = true
+        ocrNote = null
+        ocrProgress = t(
+            "جارٍ تجهيز OCR المدمج…",
+            "Preparing built-in OCR…"
+        )
+        ocrJob[0] = scope.launch {
+            val engine = AssistantOcrEngine(context.applicationContext)
+            ocrEngineRef[0] = engine
+            var done = 0
+            var replaced = 0
+            var stillBad = 0
+            val merged = HashMap(collectedPages)
+            suspend fun publishMerged(rebuildIndex: Boolean) {
+                collectedPages = HashMap(merged)
+                emptyPages = merged.values.count {
+                    it.source == AssistantPageSource.EMPTY
+                }
+                garbledPages = merged.values.count {
+                    it.source == AssistantPageSource.GARBLED
+                }
+                failedPages = merged.values.count {
+                    it.source == AssistantPageSource.FAILED
+                }
+                if (rebuildIndex) {
+                    index = withContext(Dispatchers.Default) {
+                        DocumentIndex(merged.values.toList(), pageCount)
+                    }
+                }
+            }
+            suspend fun saveMerged(): Int = if (isPasswordProtected) {
+                -2
+            } else {
+                withContext(Dispatchers.IO) {
+                    ocrStore.save(
+                        documentKey,
+                        merged.values
+                            .filter {
+                                it.source == AssistantPageSource.OCR
+                            }
+                            .associate { it.pageIndex to it.text }
+                    )
+                }
+            }
+            try {
+                engine.ensureLanguageData()
+                for (page in targets) {
+                    currentCoroutineContext().ensureActive()
+                    ocrProgress = t(
+                        "OCR صفحة ${page + 1} (${done + 1} من ${targets.size})…",
+                        "OCR page ${page + 1} (${done + 1} of ${targets.size})…"
+                    )
+                    val result = assistantOcrPage(
+                        session, engine, page, isArabic
+                    )
+                    val quality = assessAssistantTextQuality(result.text)
+                    if (result.text.isNotBlank() && !quality.garbled &&
+                        result.confidence >= 30
+                    ) {
+                        merged[page] = AssistantPageText(
+                            page,
+                            repairAssistantArabicText(result.text),
+                            AssistantPageSource.OCR
+                        )
+                        replaced++
+                    } else {
+                        stillBad++
+                    }
+                    done++
+                    // Publish every completed page; rebuild the
+                    // search index periodically on long ranges.
+                    publishMerged(
+                        rebuildIndex = done % 5 == 0 ||
+                            done == targets.size
+                    )
+                    yield()
+                }
+                publishMerged(rebuildIndex = true)
+                val ocrTotal = merged.values.count {
+                    it.source == AssistantPageSource.OCR
+                }
+                val savedCount = saveMerged()
+                val saved = savedCount >= 0
+                val truncated = saved && savedCount < ocrTotal
+                ocrNote = t(
+                    "اكتمل OCR: استُبدلت $replaced صفحة بنص مقروء" +
+                        (if (stillBad > 0) {
+                            "، وبقيت $stillBad صفحة غير صالحة للقراءة"
+                        } else {
+                            ""
+                        }) +
+                        (if (truncated) {
+                            "، وحُفظ $savedCount من $ocrTotal صفحة OCR على الجهاز (بلغ الفهرس حدّه)."
+                        } else if (saved) {
+                            "، وحُفظ فهرس OCR لهذا المستند على الجهاز."
+                        } else if (isPasswordProtected) {
+                            "، ولم يُحفظ الفهرس لأن المستند محمي بكلمة مرور."
+                        } else {
+                            "، لكن تعذّر حفظ فهرس OCR على الجهاز."
+                        }),
+                    "OCR complete: $replaced page(s) replaced with readable text" +
+                        (if (stillBad > 0) {
+                            ", $stillBad page(s) still unreadable"
+                        } else {
+                            ""
+                        }) +
+                        (if (truncated) {
+                            ", and $savedCount of $ocrTotal OCR pages were saved on this device (index limit reached)."
+                        } else if (saved) {
+                            ", and the OCR index was saved on this device."
+                        } else if (isPasswordProtected) {
+                            ", and the index was not saved because the document is password-protected."
+                        } else {
+                            ", but the OCR index could not be saved on this device."
+                        })
+                )
+            } catch (e: CancellationException) {
+                withContext(NonCancellable) {
+                    publishMerged(rebuildIndex = true)
+                    saveMerged()
+                }
+                ocrNote = t(
+                    "أُلغي OCR بعد $done من ${targets.size} صفحة؛ الصفحات المكتملة ($replaced) بقيت في الفهرس وحُفظت على الجهاز إن أمكن.",
+                    "OCR cancelled after $done of ${targets.size} page(s); completed pages ($replaced) stay in the index and were saved on-device where possible."
+                )
+                throw e
+            } catch (e: Exception) {
+                ocrNote = t(
+                    "تعذّر تشغيل OCR المدمج على هذا الجهاز الآن. لم يُستخدم أي نص مشوّه بدلاً منه.",
+                    "Built-in OCR could not run on this device now. No garbled text was used instead."
+                )
+            } finally {
+                ocrRunning = false
+                ocrProgress = ""
+                ocrJob[0] = null
+                ocrEngineRef[0] = null
+                runCatching { engine.close() }
+            }
         }
     }
 
@@ -1015,9 +1236,27 @@ internal fun AssistantPanel(
                 }
             }
 
+            if (geminiSettings.mode == AssistantMode.LOCAL) {
+                Button(
+                    onClick = { showSettings = true },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    Text(
+                        t(
+                            "تفعيل ذكاء Gemini (Nano أو بمفتاحي) — خطوات قصيرة",
+                            "Activate Gemini intelligence (Nano or my key) — short steps"
+                        )
+                    )
+                }
+            }
+
             // Indexing status
-            if (indexing || indexCancelled || indexFailed ||
-                ((emptyPages > 0 || failedPages > 0) && !indexing)
+            if (indexing || indexCancelled || indexFailed || ocrRunning ||
+                ocrNote != null ||
+                ((emptyPages > 0 || garbledPages > 0 ||
+                    failedPages > 0) && !indexing)
             ) {
                 Column(
                     modifier = Modifier
@@ -1046,17 +1285,35 @@ internal fun AssistantPanel(
                                     "جارٍ قراءة الصفحات… $indexedPages من $pageCount (الصفحة الحالية أولاً)",
                                     "Reading pages… $indexedPages of $pageCount (current page first)"
                                 )
-                                failedPages > 0 && emptyPages > 0 -> t(
-                                    "تعذّر استخراج $failedPages صفحة (خطأ استخراج، ليست بالضرورة ممسوحة؛ أعد فتح المساعد للمحاولة)، و$emptyPages صفحة بلا طبقة نص (ممسوحة؟) — شغّل OCR أولاً لتشملها الإجابات.",
-                                    "Extraction failed on $failedPages page(s) (an error, not necessarily scanned; reopen the assistant to retry), and $emptyPages page(s) have no text layer (scanned?) — run OCR first to include them."
-                                )
-                                failedPages > 0 -> t(
-                                    "تعذّر استخراج $failedPages صفحة (خطأ استخراج، ليست بالضرورة ممسوحة) — أعد فتح المساعد للمحاولة مجدداً.",
-                                    "Extraction failed on $failedPages page(s) (an error, not necessarily scanned) — reopen the assistant to retry."
-                                )
+                                ocrRunning -> ocrProgress
+                                ocrNote != null && emptyPages == 0 &&
+                                    garbledPages == 0 && failedPages == 0 ->
+                                    ocrNote!!
                                 else -> t(
-                                    "$emptyPages صفحة بلا طبقة نص (ممسوحة؟) — شغّل OCR أولاً لتشملها الإجابات.",
-                                    "$emptyPages page(s) without a text layer (scanned?) — run OCR first to include them."
+                                    "${emptyPages + garbledPages} صفحة بلا نص صالح" +
+                                        (if (garbledPages > 0) {
+                                            " (منها $garbledPages طبقة نص مشوّهة رموز وحروف مفككة استُبعدت ولن تُلخَّص)"
+                                        } else {
+                                            ""
+                                        }) +
+                                        (if (failedPages > 0) {
+                                            "، وتعذّر استخراج $failedPages صفحة"
+                                        } else {
+                                            ""
+                                        }) +
+                                        " — شغّل OCR المدمج لتشملها الإجابات بمراجعها.",
+                                    "${emptyPages + garbledPages} page(s) without valid text" +
+                                        (if (garbledPages > 0) {
+                                            " (including $garbledPages garbled text layer(s) excluded and never summarised)"
+                                        } else {
+                                            ""
+                                        }) +
+                                        (if (failedPages > 0) {
+                                            ", and extraction failed on $failedPages page(s)"
+                                        } else {
+                                            ""
+                                        }) +
+                                        " — run built-in OCR to include them with references."
                                 )
                             },
                             style = MaterialTheme.typography.bodySmall,
@@ -1075,6 +1332,42 @@ internal fun AssistantPanel(
                                 indexedPages.toFloat() / pageCount.toFloat()
                             },
                             modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (ocrRunning) {
+                        Spacer(Modifier.height(4.dp))
+                        LinearProgressIndicator(
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        TextButton(onClick = {
+                            ocrEngineRef[0]?.requestStop()
+                            ocrJob[0]?.cancel()
+                        }) {
+                            Text(t("إلغاء OCR", "Cancel OCR"))
+                        }
+                    } else if (!indexing &&
+                        (emptyPages > 0 || garbledPages > 0)
+                    ) {
+                        Spacer(Modifier.height(6.dp))
+                        Button(
+                            onClick = { showOcrDialog = true },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                t(
+                                    "تشغيل OCR المدمج للصفحات غير الصالحة",
+                                    "Run built-in OCR on invalid pages"
+                                )
+                            )
+                        }
+                    }
+                    if (ocrNote != null && !ocrRunning &&
+                        (emptyPages > 0 || garbledPages > 0)
+                    ) {
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            ocrNote!!,
+                            style = MaterialTheme.typography.bodySmall
                         )
                     }
                 }
@@ -1383,6 +1676,114 @@ internal fun AssistantPanel(
         }
     }
 
+    if (showOcrDialog) {
+        var rangeText by remember(showOcrDialog) {
+            mutableStateOf("${currentPage + 1}-${minOf(pageCount, currentPage + 10)}")
+        }
+        val invalidPages = collectedPages.values
+            .filter {
+                it.source == AssistantPageSource.EMPTY ||
+                    it.source == AssistantPageSource.GARBLED
+            }
+            .map { it.pageIndex }.sorted()
+        fun parseRange(): List<Int> {
+            val normalized = rangeText.map { ch ->
+                when (ch) {
+                    in '٠'..'٩' -> '0' + (ch - '٠')
+                    in '۰'..'۹' -> '0' + (ch - '۰')
+                    else -> ch
+                }
+            }.joinToString("")
+            val nums = Regex("\\d+").findAll(normalized)
+                .mapNotNull { it.value.toLongOrNull() }.toList()
+            if (nums.isEmpty() || pageCount <= 0) return emptyList()
+            val lo = minOf(nums[0], nums.getOrElse(1) { nums[0] })
+                .coerceIn(1L, pageCount.toLong()).toInt()
+            val hi = maxOf(nums[0], nums.getOrElse(1) { nums[0] })
+                .coerceIn(1L, pageCount.toLong()).toInt()
+            return (minOf(lo, hi)..maxOf(lo, hi)).map { it - 1 }
+        }
+        AlertDialog(
+            onDismissRequest = { showOcrDialog = false },
+            title = {
+                Text(t("تشغيل OCR المدمج؟", "Run built-in OCR?"))
+            },
+            text = {
+                Column {
+                    Text(
+                        t(
+                            "سيُصيَّر كل صفحة مختارة ويُتعرف نصها على جهازك فقط بـTesseract المدمج، ويستبدل النص المقروء طبقة النص المفقودة/المشوّهة في فهرس المساعد ويُحفظ الفهرس على الجهاز (إلا لمستند محمي). لا يُرسل شيء خارج الجهاز. الصفحات الكثيرة تستغرق وقتاً وبطارية، ويمكن الإلغاء.",
+                            "Each chosen page is rendered and recognised on your device only with bundled Tesseract; readable text replaces the missing/garbled layer in the assistant index and the index is saved on-device (except protected documents). Nothing leaves the device. Many pages take time and battery; you can cancel."
+                        ),
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Button(
+                        onClick = {
+                            showOcrDialog = false
+                            runAssistantOcr(listOf(currentPage))
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            t(
+                                "OCR للصفحة الحالية (${currentPage + 1})",
+                                "OCR current page (${currentPage + 1})"
+                            )
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = rangeText,
+                        onValueChange = { rangeText = it.take(20) },
+                        label = {
+                            Text(t("نطاق الصفحات، مثال 1-10", "Page range, e.g. 1-10"))
+                        },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Button(
+                        onClick = {
+                            val pages = parseRange()
+                            if (pages.isNotEmpty()) {
+                                showOcrDialog = false
+                                runAssistantOcr(pages)
+                            }
+                        },
+                        enabled = parseRange().isNotEmpty(),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(t("OCR للنطاق المحدد", "OCR selected range"))
+                    }
+                    if (invalidPages.isNotEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Button(
+                            onClick = {
+                                showOcrDialog = false
+                                runAssistantOcr(invalidPages)
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                t(
+                                    "OCR لكل الصفحات غير الصالحة (${invalidPages.size})",
+                                    "OCR all invalid pages (${invalidPages.size})"
+                                )
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { showOcrDialog = false }) {
+                    Text(t("إلغاء", "Cancel"))
+                }
+            }
+        )
+    }
+
     if (showSettings) {
         // Draft settings: NOTHING here is persisted until Save.
         // Cancel (or dismiss) discards voice, mode, Gemini and a
@@ -1433,13 +1834,123 @@ internal fun AssistantPanel(
                     Column(modifier = Modifier.fillMaxWidth()) {
                         Text(
                             t(
-                                "كل التغييرات هنا مؤقتة ولا تُحفظ إلا بزر «حفظ»؛ «إلغاء» يلغيها كلها.",
-                                "All changes here are temporary and are saved only with Save; Cancel discards them all."
+                                "إعدادات الصوت والمحرك مسودة لا تُحفظ إلا بزر «حفظ». أما زرا «تفعيل Nano الآن» و«حفظ المفتاح مشفّراً وتفعيل Gemini الآن» فيفعّلان فوراً ولا يلغيهما «إلغاء».",
+                                "Voice/engine settings are a draft saved only with Save. The Activate Nano and Save-key-and-activate-Gemini buttons act immediately and Cancel does not undo them."
                             ),
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Bold
                         )
                         Spacer(Modifier.height(8.dp))
+                        val uriHandler = LocalUriHandler.current
+                        Text(
+                            t(
+                                "تفعيل ذكاء Gemini خطوة خطوة:\n" +
+                                    "١) إن كان Nano متاحاً على جهازك اضغط «تفعيل Nano الآن» — بلا مفتاح وبلا إرسال.\n" +
+                                    "٢) أو افتح Google AI Studio وأنشئ مفتاحك وانسخه.\n" +
+                                    "٣) الصق المفتاح في حقل «مفتاح Gemini API» أسفل، ثم اضغط «حفظ المفتاح مشفّراً وتفعيل Gemini الآن».\n" +
+                                    "لا مفتاح مضمّناً في التطبيق، ولا يُرسل أي مقطع إلا بموافقتك قبل كل سؤال.",
+                                "Activate Gemini intelligence step by step:\n" +
+                                    "1) If Nano is available on your device, press \"Activate Nano now\" — no key, nothing sent.\n" +
+                                    "2) Or open Google AI Studio, create your key and copy it.\n" +
+                                    "3) Paste the key in the \"Gemini API key\" field below, then press \"Save key encrypted and activate Gemini now\".\n" +
+                                    "No key is embedded in the app, and no passage is sent except with your consent before each question."
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        if (nanoStatus == NanoStatus.AVAILABLE) {
+                            Button(
+                                onClick = {
+                                    geminiStore.saveMode(AssistantMode.NANO)
+                                    draftMode = AssistantMode.NANO
+                                    geminiSettings = geminiStore.settings()
+                                    settingsError = t(
+                                        "تم تفعيل Gemini Nano على الجهاز الآن.",
+                                        "Gemini Nano on-device is now activated."
+                                    )
+                                },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Text(
+                                    t(
+                                        "تفعيل Gemini Nano الآن (على الجهاز)",
+                                        "Activate Gemini Nano now (on-device)"
+                                    )
+                                )
+                            }
+                            Spacer(Modifier.height(8.dp))
+                        }
+                        Button(
+                            onClick = {
+                                runCatching {
+                                    uriHandler.openUri(
+                                        "https://aistudio.google.com/apikey"
+                                    )
+                                }.onFailure {
+                                    settingsError = t(
+                                        "تعذّر فتح Google AI Studio؛ افتح aistudio.google.com/apikey في متصفحك.",
+                                        "Could not open Google AI Studio; open aistudio.google.com/apikey in your browser."
+                                    )
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                t(
+                                    "١) فتح Google AI Studio لإنشاء مفتاحي",
+                                    "1) Open Google AI Studio to create my key"
+                                )
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Button(
+                            onClick = {
+                                val saved = geminiStore.save(
+                                    true,
+                                    geminiModel,
+                                    geminiKeyInput.ifBlank { null }
+                                )
+                                if (saved) {
+                                    geminiStore.saveMode(
+                                        AssistantMode.GEMINI_API
+                                    )
+                                    draftMode = AssistantMode.GEMINI_API
+                                    geminiEnabled = true
+                                    pendingKeyDelete = false
+                                    geminiKeyInput = ""
+                                    geminiSettings = geminiStore.settings()
+                                    settingsError = t(
+                                        "تم حفظ مفتاحك مشفّراً وتفعيل Gemini. صلاحية المفتاح تثبت عند أول إجابة.",
+                                        "Your key was saved encrypted and Gemini activated. Key validity is proven by the first answer."
+                                    )
+                                } else {
+                                    settingsError = t(
+                                        "تعذّر حفظ المفتاح مشفّراً؛ لم يُفعَّل Gemini.",
+                                        "The key could not be saved encrypted; Gemini was not activated."
+                                    )
+                                }
+                            },
+                            enabled = effectiveHasKey,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                t(
+                                    "٣) حفظ المفتاح مشفّراً وتفعيل Gemini الآن",
+                                    "3) Save key encrypted and activate Gemini now"
+                                )
+                            )
+                        }
+                        if (!effectiveHasKey) {
+                            Text(
+                                t(
+                                    "زر التفعيل يعمل بعد لصق مفتاحك في الحقل أسفل (الخطوة ٢).",
+                                    "The activation button works after pasting your key in the field below (step 2)."
+                                ),
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Spacer(Modifier.height(12.dp))
                         Text(
                             t(
                                 "لغة الصوت: التعرف يطلب ar-SA (فصحى) أو ar-EG من محرك جهازك دون ضمان أو إثبات للهجة — قد يستخدم المحرك عربية عامة ولا ندّعي مصرية في التعرف. النطق بالمصرية فقط إن أكّد المحرك صوت ar-EG بالضبط، وإلا يُعلن البديل العام. دقة الفهم والنطق تعتمد على محرك جهازك وحزم لغته، ولا ندّعي دقة مقاسة على جهازك.",

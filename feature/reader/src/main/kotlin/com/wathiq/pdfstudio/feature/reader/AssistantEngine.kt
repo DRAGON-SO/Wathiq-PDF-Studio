@@ -22,7 +22,7 @@ import kotlin.math.max
  */
 
 /** FAILED = extraction error (never report it as a scanned page). */
-enum class AssistantPageSource { TEXT_LAYER, OCR, EMPTY, FAILED }
+enum class AssistantPageSource { TEXT_LAYER, OCR, EMPTY, FAILED, GARBLED }
 
 data class AssistantPageText(
     val pageIndex: Int,
@@ -258,6 +258,21 @@ class DocumentIndex(
     val ocrPageCount: Int get() = pages.count { it.source == AssistantPageSource.OCR }
     val textPageCount: Int get() = pages.count { it.source == AssistantPageSource.TEXT_LAYER }
     val failedPageCount: Int get() = pages.count { it.source == AssistantPageSource.FAILED }
+    val garbledPageCount: Int get() = pages.count {
+        it.source == AssistantPageSource.GARBLED ||
+            ((it.source == AssistantPageSource.TEXT_LAYER ||
+                it.source == AssistantPageSource.OCR) &&
+                assessAssistantTextQuality(it.text).garbled)
+    }
+    /** Pages that must never be quoted: empty, failed or garbled. */
+    val unusablePageIndices: Set<Int> get() = pages.filter {
+        it.source == AssistantPageSource.EMPTY ||
+            it.source == AssistantPageSource.FAILED ||
+            it.source == AssistantPageSource.GARBLED ||
+            ((it.source == AssistantPageSource.TEXT_LAYER ||
+                it.source == AssistantPageSource.OCR) &&
+                assessAssistantTextQuality(it.text).garbled)
+    }.map { it.pageIndex }.toSet()
 
     init {
         // Running headers/footers: a short line repeated on many pages
@@ -282,18 +297,53 @@ class DocumentIndex(
         val cleanedBuilt = ArrayList<AssistantPageText>()
         var order = 0
         for (page in sortedPages) {
+            // Quality gate: a broken text layer (replacement glyphs,
+            // spaced single letters, reversed fragments) is never
+            // indexed or quoted. OCR must replace it first.
+            if (page.source == AssistantPageSource.GARBLED ||
+                page.source == AssistantPageSource.EMPTY ||
+                page.source == AssistantPageSource.FAILED ||
+                ((page.source == AssistantPageSource.TEXT_LAYER ||
+                    page.source == AssistantPageSource.OCR) &&
+                    assessAssistantTextQuality(page.text).garbled)
+            ) {
+                cleanedBuilt += AssistantPageText(
+                    page.pageIndex, "",
+                    if (page.source == AssistantPageSource.TEXT_LAYER ||
+                        page.source == AssistantPageSource.OCR
+                    ) {
+                        AssistantPageSource.GARBLED
+                    } else {
+                        page.source
+                    }
+                )
+                continue
+            }
+            val repairedPage = page.copy(
+                text = repairAssistantArabicText(page.text)
+            )
             val pageText = if (furniture.isEmpty()) {
-                page.text
+                repairedPage.text
             } else {
-                cleanAssistantText(page.text).lines()
+                cleanAssistantText(repairedPage.text).lines()
                     .filter { normalizeForSearch(it.trim()) !in furniture }
                     .joinToString("\n")
             }
+            val cleanSentences = splitSentences(pageText)
+                .filter { !isGarbledAssistantSentence(it) }
             cleanedBuilt += AssistantPageText(
-                page.pageIndex, cleanAssistantText(pageText), page.source
+                page.pageIndex,
+                if (cleanSentences.isNotEmpty()) {
+                    cleanSentences.joinToString("\n")
+                } else {
+                    cleanAssistantText(pageText)
+                },
+                page.source
             )
             for (sentence in splitSentences(pageText)) {
-                if (sentence.length >= 3 && sentence.any { it.isLetter() }) {
+                if (sentence.length >= 3 && sentence.any { it.isLetter() } &&
+                    !isGarbledAssistantSentence(sentence)
+                ) {
                     built += Passage(page.pageIndex, sentence, order++)
                 }
             }
@@ -488,6 +538,165 @@ fun cleanAssistantText(raw: String): String {
         .replace(Regex("\n{3,}"), "\n\n").trim()
 }
 
+
+/** Quality verdict for one page's extracted text layer. */
+data class AssistantTextQuality(
+    val score: Double,
+    val garbled: Boolean,
+    val singleLetterRatio: Double,
+    val replacementRatio: Double,
+    val arabicRatio: Double
+)
+
+/**
+ * Detects a broken PDF text layer: replacement/private-use glyphs,
+ * Arabic letters spaced one-by-one, and fragment tokens with no
+ * recognisable words. Such text must never be summarised or quoted;
+ * OCR of the rendered page is the honest replacement. Short real
+ * pages (a title, one line) stay usable: garbling needs several
+ * independent signals, so tables/math with symbols are not rejected
+ * on one metric alone.
+ */
+fun assessAssistantTextQuality(raw: String): AssistantTextQuality {
+    val nonSpace = raw.count { !it.isWhitespace() }
+    if (nonSpace == 0) {
+        return AssistantTextQuality(0.0, false, 0.0, 0.0, 0.0)
+    }
+    val badGlyphs = raw.count {
+        it == '�' || it.code in 0xE000..0xF8FF ||
+            (it.code < 0x20 && it != '\n' && it != '\t')
+    }
+    val replacementRatio = badGlyphs.toDouble() / nonSpace
+    val tokens = Regex("[\\p{L}\\p{N}]+").findAll(raw)
+        .map { it.value }.toList()
+    if (tokens.isEmpty()) {
+        return AssistantTextQuality(
+            0.0, replacementRatio > 0.02, 0.0, replacementRatio, 0.0
+        )
+    }
+    val single = tokens.count { it.length == 1 && it[0].isLetter() }
+    val singleRatio = single.toDouble() / tokens.size
+    val avgLen = tokens.sumOf { it.length }.toDouble() / tokens.size
+    val arabicTokens = tokens.count { t ->
+        t.any { it in '\u0600'..'\u06FF' }
+    }
+    val arabicRatio = arabicTokens.toDouble() / tokens.size
+    val commonHits = tokens.count {
+        normalizeForSearch(it) in ARABIC_COMMON ||
+            normalizeForSearch(it).let { n ->
+                n.length > 3 && n.startsWith("ال")
+            }
+    }
+    val commonRatio = commonHits.toDouble() / tokens.size
+    var score = 1.0
+    score -= replacementRatio * 6.0
+    if (tokens.size >= 8) score -= max(0.0, singleRatio - 0.18) * 1.6
+    if (tokens.size >= 8 && avgLen < 2.6) score -= (2.6 - avgLen) * 0.35
+    // Joining spaced letters across word boundaries collapses a page
+    // into giant pseudo-words; that is still garbled, not a repair.
+    if (avgLen > 10.0) score -= minOf(0.7, (avgLen - 10.0) * 0.08)
+    if (arabicRatio > 0.5 && tokens.size >= 12 && commonRatio < 0.03) {
+        score -= 0.25
+    }
+    score = score.coerceIn(0.0, 1.0)
+    val garbled = when {
+        replacementRatio > 0.025 && tokens.size >= 5 -> true
+        tokens.size >= 10 && singleRatio > 0.45 && avgLen < 2.5 -> true
+        tokens.size >= 16 && singleRatio > 0.34 &&
+            arabicRatio > 0.5 && commonRatio < 0.03 -> true
+        avgLen > 24.0 -> true
+        tokens.size >= 20 && score < 0.35 -> true
+        else -> false
+    }
+    return AssistantTextQuality(
+        score, garbled, singleRatio, replacementRatio, arabicRatio
+    )
+}
+
+/** One sentence that is itself fragment garbage inside a mixed page. */
+fun isGarbledAssistantSentence(sentence: String): Boolean {
+    if (sentence.contains('�')) return true
+    val tokens = Regex("[\\p{L}\\p{N}]+").findAll(sentence)
+        .map { it.value }.toList()
+    if (tokens.size < 4) return false
+    val single = tokens.count { it.length == 1 && it[0].isLetter() }
+    return single.toDouble() / tokens.size > 0.55
+}
+
+private fun joinSpacedArabicLetters(line: String): String {
+    val tokens = line.split(Regex("\\s+")).filter { it.isNotEmpty() }
+    val out = ArrayList<String>()
+    var run = StringBuilder()
+    fun flush() {
+        if (run.isNotEmpty()) {
+            out += run.toString()
+            run = StringBuilder()
+        }
+    }
+    for (token in tokens) {
+        val bare = token.trim('،', '.', '؛', ':', '؟', '(', ')')
+        if (bare.length == 1 && bare[0] in '\u0600'..'\u06FF') {
+            run.append(bare)
+        } else {
+            flush()
+            out += token
+        }
+    }
+    flush()
+    return out.joinToString(" ")
+}
+
+private fun reverseArabicTokens(line: String): String =
+    line.split(Regex("\\s+")).filter { it.isNotEmpty() }
+        .joinToString(" ") { token ->
+            if (token.any { it in '\u0600'..'\u06FF' }) {
+                token.reversed()
+            } else {
+                token
+            }
+        }
+
+/**
+ * Best-effort Arabic encoding repair, accepted only when a candidate
+ * is measurably more word-like than the original: joining spaced
+ * single letters, un-reversing visual-order tokens/lines. If no
+ * candidate passes the quality gate the cleaned original is returned
+ * and the caller must treat the page as garbled (OCR), never quote it.
+ */
+fun repairAssistantArabicText(raw: String): String {
+    val cleaned = cleanAssistantText(raw)
+    val base = assessAssistantTextQuality(raw)
+    if (!base.garbled && base.score > 0.72) return cleaned
+    val candidates = listOf(
+        cleaned,
+        cleaned.lines().joinToString("\n") { joinSpacedArabicLetters(it) },
+        cleaned.lines().joinToString("\n") { reverseArabicTokens(it) },
+        cleaned.lines().joinToString("\n") {
+            reverseArabicTokens(joinSpacedArabicLetters(it))
+        },
+        cleaned.lines().joinToString("\n") { line ->
+            line.split(Regex("\\s+")).filter { it.isNotEmpty() }
+                .reversed().joinToString(" ") { token ->
+                    if (token.any { it in '\u0600'..'\u06FF' }) {
+                        token.reversed()
+                    } else {
+                        token
+                    }
+                }
+        }
+    ).distinct()
+    val best = candidates.maxByOrNull {
+        assessAssistantTextQuality(it).score
+    } ?: cleaned
+    return if (assessAssistantTextQuality(best).score >
+        assessAssistantTextQuality(cleaned).score + 0.05
+    ) {
+        best
+    } else {
+        cleaned
+    }
+}
+
 /**
  * Repairs lam-alef/shadda fragmentation seen in real Arabic PDFs:
  * standalone "ال" is extracted "لا" (the article never stands alone),
@@ -668,11 +877,11 @@ object AssistantEngine {
 
     private fun noText(arabic: Boolean): AssistantAnswer = AssistantAnswer(
         text = if (arabic) {
-            "لم أجد نصاً قابلاً للقراءة في هذا المستند (لا طبقة نص، وتعذّر OCR). " +
-                "جرّب أداة OCR من الشاشة الرئيسية ثم أعد المحاولة."
+            "لم أجد نصاً صالحاً للقراءة في هذا المستند: طبقة النص مفقودة أو مشوّهة. " +
+                "شغّل OCR المدمج من زرّه في هذا المساعد للصفحة أو النطاق، ثم أعد الطلب؛ لن ألخّص نصاً مشوّهاً."
         } else {
-            "I found no readable text in this document (no text layer and OCR " +
-                "could not read it). Try the OCR tool from Home, then retry."
+            "I found no valid readable text in this document: the text layer is missing or garbled. " +
+                "Run the built-in OCR from its button in this assistant for the page or range, then retry; I will not summarise garbled text."
         },
         noAnswer = true
     )
@@ -872,7 +1081,16 @@ object AssistantEngine {
                 val missing = scope.range.filter {
                     it !in index.indexedPageIndices
                 }
-                if (missing.size + failed.size == scope.range.count()) {
+                val unusable = scope.range.filter {
+                    it in index.unusablePageIndices &&
+                        index.pages.any { page ->
+                            page.pageIndex == it &&
+                                page.source != AssistantPageSource.FAILED
+                        }
+                }
+                if (missing.size + failed.size + unusable.size >=
+                    scope.range.count()
+                ) {
                     val pagesLabel = if (scope.range.first == scope.range.last) {
                         pageLabel(scope.range.first, arabic)
                     } else if (arabic) {
@@ -881,7 +1099,19 @@ object AssistantEngine {
                         "pages ${scope.range.first + 1}–${scope.range.last + 1}"
                     }
                     AssistantAnswer(
-                        text = if (failed.isNotEmpty() && missing.isEmpty()) {
+                        text = if (unusable.isNotEmpty() &&
+                            failed.isEmpty() && missing.isEmpty()
+                        ) {
+                            if (arabic) {
+                                "طبقة نص $pagesLabel مفقودة أو مشوّهة " +
+                                    "(رموز وحروف مفككة)، فلن ألخّصها. " +
+                                    "شغّل OCR المدمج لهذه الصفحة/النطاق من زر OCR في المساعد، ثم أعد الطلب."
+                            } else {
+                                "The text layer of $pagesLabel is missing or garbled " +
+                                    "(symbols and fragmented letters), so I will not summarise it. " +
+                                    "Run the built-in OCR for this page/range from the OCR button in the assistant, then retry."
+                            }
+                        } else if (failed.isNotEmpty() && missing.isEmpty()) {
                             if (arabic) {
                                 "تعذّر استخراج نص $pagesLabel " +
                                     "(خطأ استخراج، وليست بالضرورة ممسوحة). " +
@@ -926,6 +1156,17 @@ object AssistantEngine {
                             "Note: extraction failed for pages " +
                                 failed.joinToString(", ") { "${it + 1}" } +
                                 "; they are not included in this summary."
+                        }
+                    }
+                    if (unusable.isNotEmpty()) {
+                        notes += if (arabic) {
+                            "تنبيه: طبقة نص الصفحات " +
+                                unusable.joinToString("، ") { "${it + 1}" } +
+                                " مفقودة أو مشوّهة فاستُبعدت من الملخص؛ شغّل OCR لها لتشملها."
+                        } else {
+                            "Note: pages " +
+                                unusable.joinToString(", ") { "${it + 1}" } +
+                                " have a missing/garbled text layer and were excluded; run OCR on them to include them."
                         }
                     }
                     if (missing.isNotEmpty()) {
