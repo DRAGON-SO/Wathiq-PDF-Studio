@@ -92,6 +92,34 @@ class WathiqThemeTokensTest {
     }
 
     @Test
+    fun `navigation shell selected state meets WCAG AA contrast`() {
+        // Selected icon on its turquoise indicator pill, and the
+        // selected label on the shell surface, in both themes.
+        val cases = listOf(
+            Triple("light", WathiqLightExtendedColors, WathiqLightColorScheme),
+            Triple("dark", WathiqDarkExtendedColors, WathiqDarkColorScheme)
+        )
+        for ((name, extended, scheme) in cases) {
+            val iconRatio = contrastRatio(extended.onNavIndicator, extended.navIndicator)
+            assertTrue(
+                "$name onNavIndicator/navIndicator contrast $iconRatio is below WCAG AA 4.5",
+                iconRatio >= 4.5f
+            )
+            val labelRatio = contrastRatio(extended.navSelectedLabel, scheme.surface)
+            assertTrue(
+                "$name navSelectedLabel/surface contrast $labelRatio is below WCAG AA 4.5",
+                labelRatio >= 4.5f
+            )
+            // Unselected shell items use onSurfaceVariant on surface.
+            val unselectedRatio = contrastRatio(scheme.onSurfaceVariant, scheme.surface)
+            assertTrue(
+                "$name unselected nav contrast $unselectedRatio is below WCAG AA 4.5",
+                unselectedRatio >= 4.5f
+            )
+        }
+    }
+
+    @Test
     fun `arabic typography uses no letter spacing`() {
         val typography = WathiqArabicTypography
         val styles = listOf(

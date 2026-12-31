@@ -1,3 +1,6 @@
+import java.io.File
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -5,6 +8,36 @@ plugins {
     alias(libs.plugins.hilt.android)
     alias(libs.plugins.ksp)
 }
+
+// Release signing lives OUTSIDE the repository. The properties file is
+// located via the WATHIQ_SIGNING_PROPERTIES environment variable, or by
+// default at ../../signing/signing.properties relative to the project root
+// (i.e. beside the checkout's parent, never inside it). Expected keys:
+// storeFile (absolute, or relative to the properties file), storePassword,
+// keyAlias, keyPassword. If the file is absent the build still works:
+// release is left unsigned and debug keeps the default debug key. See
+// docs/UPDATE_RELEASE.md.
+val signingPropertiesFile: File =
+    System.getenv("WATHIQ_SIGNING_PROPERTIES")
+        ?.takeIf { it.isNotBlank() }
+        ?.let { rootProject.file(it) }
+        ?: rootProject.file("../../signing/signing.properties")
+val hasReleaseSigning: Boolean = signingPropertiesFile.isFile
+val signingProperties = Properties().apply {
+    if (hasReleaseSigning) {
+        signingPropertiesFile.inputStream().use { load(it) }
+    } else {
+        logger.warn(
+            "Wathiq: no signing properties at ${signingPropertiesFile.path}; " +
+                "release will be unsigned and debug will use the default debug key."
+        )
+    }
+}
+fun signingProperty(name: String): String =
+    signingProperties.getProperty(name)?.takeIf { it.isNotBlank() }
+        ?: throw GradleException(
+            "Wathiq: signing properties file ${signingPropertiesFile.path} is missing '$name'."
+        )
 
 android {
     namespace = "com.wathiq.pdfstudio"
@@ -14,8 +47,8 @@ android {
         applicationId = "com.wathiq.pdfstudio"
         minSdk = 24
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.1.0-phase2"
+        versionCode = 4
+        versionName = "1.0.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -32,8 +65,37 @@ android {
         }
     }
 
+    signingConfigs {
+        if (hasReleaseSigning) {
+            create("release") {
+                val storeFilePath = signingProperty("storeFile")
+                val storeFileCandidate = File(storeFilePath)
+                storeFile = if (storeFileCandidate.isAbsolute) {
+                    storeFileCandidate
+                } else {
+                    File(signingPropertiesFile.parentFile, storeFilePath)
+                }
+                storePassword = signingProperty("storePassword")
+                keyAlias = signingProperty("keyAlias")
+                keyPassword = signingProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
+        debug {
+            // Sign debug builds with the release key when it is available,
+            // so a debug build can update an installed release build (and
+            // vice versa) without an uninstall. Without the key, the
+            // default debug key is used as before.
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
+        }
         release {
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(

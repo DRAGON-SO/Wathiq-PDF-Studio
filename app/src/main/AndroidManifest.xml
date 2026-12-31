@@ -1,6 +1,26 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- In-app update check/download (see docs/UPDATE_RELEASE.md).
+         The engine needs INTERNET only and never queries connectivity
+         state (ACCESS_NETWORK_STATE in the merged manifest comes from
+         the ML Kit library, not from the update engine). -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Allows requesting installation of a downloaded update APK; the
+         user still confirms each install in the system installer. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- Document scanner camera. Requested at runtime only when the
+         scanner opens; gallery import works without it. The camera
+         hardware feature is not required, so devices without a camera
+         can still install the app and import images instead. -->
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+    <uses-feature
+        android:name="android.hardware.camera.autofocus"
+        android:required="false" />
+
     <application
         android:name=".WathiqApplication"
         android:allowBackup="false"
@@ -17,6 +37,16 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- Receives the result of a PackageInstaller update session.
+             Not exported: only this app (via its own PendingIntent) may
+             deliver the install-status broadcast. -->
+        <receiver
+            android:name="com.wathiq.pdfstudio.update.UpdateInstallReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="com.wathiq.pdfstudio.UPDATE_INSTALL_STATUS" />
+            </intent-filter>
+        </receiver>
         <provider
             android:name="androidx.core.content.FileProvider"
             android:authorities="${applicationId}.fileprovider"

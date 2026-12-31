@@ -38,7 +38,15 @@ class PdfiumNativeBridgePortTest {
 
                 assertEquals(1, native.threadIds.toSet().size)
                 assertEquals(port.nativeThreadId, native.threadIds.first())
-                assertTrue(native.threadNames.all { it == "wathiq-pdfium-actor" })
+                // Coroutine debug mode (assertions on) appends
+                // " @coroutine#N" to the thread name; the single-thread
+                // guarantee itself is asserted by thread id above.
+                assertTrue(
+                    native.threadNames.all {
+                        it == "wathiq-pdfium-actor" ||
+                            it.startsWith("wathiq-pdfium-actor @coroutine")
+                    }
+                )
                 assertEquals(1, native.initCount.get())
                 assertEquals(1, native.releaseCount.get())
                 assertEquals(8, native.openCount.get())

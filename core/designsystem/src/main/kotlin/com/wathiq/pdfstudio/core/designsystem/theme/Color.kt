@@ -160,7 +160,17 @@ data class WathiqExtendedColors(
     val info: Color,
     val onInfo: Color,
     val infoContainer: Color,
-    val onInfoContainer: Color
+    val onInfoContainer: Color,
+    /**
+     * Selected-item pill behind the icon in the app shell (bottom bar /
+     * navigation rail): saturated turquoise in both themes, with
+     * [onNavIndicator] on it and [navSelectedLabel] for the label below
+     * it on the shell surface. Kept here so the shell never hard-codes
+     * brand colours that could drift from the palette.
+     */
+    val navIndicator: Color,
+    val onNavIndicator: Color,
+    val navSelectedLabel: Color
 )
 
 val WathiqLightExtendedColors = WathiqExtendedColors(
@@ -175,7 +185,12 @@ val WathiqLightExtendedColors = WathiqExtendedColors(
     info = WathiqPalette.Navy600,
     onInfo = Color(0xFFFFFFFF),
     infoContainer = WathiqPalette.Navy100,
-    onInfoContainer = WathiqPalette.Navy800
+    onInfoContainer = WathiqPalette.Navy800,
+    // White icon on this turquoise is 4.95:1; the navy label on the
+    // white shell surface is 14.5:1.
+    navIndicator = Color(0xFF0E7C86),
+    onNavIndicator = WathiqPalette.White,
+    navSelectedLabel = Color(0xFF0B2A4A)
 )
 
 val WathiqDarkExtendedColors = WathiqExtendedColors(
@@ -190,7 +205,12 @@ val WathiqDarkExtendedColors = WathiqExtendedColors(
     info = WathiqPalette.Navy200,
     onInfo = WathiqPalette.Navy800,
     infoContainer = WathiqPalette.Navy600,
-    onInfoContainer = WathiqPalette.Navy100
+    onInfoContainer = WathiqPalette.Navy100,
+    // Deep-navy icon on this bright turquoise is 8.1:1; the pale
+    // turquoise label on the dark shell surface is 11.1:1.
+    navIndicator = Color(0xFF2DD4BF),
+    onNavIndicator = Color(0xFF062A3A),
+    navSelectedLabel = Color(0xFF7FE3D4)
 )
 
 /** Extended semantic colors for the active theme; defaults to light. */

@@ -1,7 +1,10 @@
 package com.wathiq.pdfstudio.feature.organizer
 
+import com.wathiq.pdfstudio.core.pdfium.PdfiumError
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class PagePlanTest {
@@ -33,6 +36,45 @@ class PagePlanTest {
         assertNull(parsePageRange("2-11", 10))
         assertNull(parsePageRange("أ-ب", 10))
         assertNull(parsePageRange("", 10))
+    }
+
+    @Test fun errorMessagesAreClearInBothLanguages() {
+        for (error in PdfiumError.entries) {
+            for (isArabic in listOf(true, false)) {
+                val message = organizerPdfErrorMessage(error, isArabic)
+                assertTrue(message.isNotBlank())
+                // Raw enum names must never leak into the UI.
+                assertFalse(message.contains(error.name))
+            }
+        }
+        assertTrue(
+            organizerPdfErrorMessage(
+                PdfiumError.INVALID_OR_CORRUPTED, isArabic = true
+            ).contains("تالف")
+        )
+        assertTrue(
+            organizerPdfErrorMessage(
+                PdfiumError.EMPTY_FILE, isArabic = false
+            ).contains("empty")
+        )
+    }
+
+    @Test fun mergeLabelsAreExplicit() {
+        assertEquals("دمج الكل وإنشاء الملف", buildAllLabel(3, isArabic = true))
+        assertEquals("Merge all & create", buildAllLabel(2, isArabic = false))
+        assertEquals("إنشاء الملف الناتج", buildAllLabel(1, isArabic = true))
+        assertEquals(
+            "دمج الصفحات المحددة", selectedPagesLabel(2, isArabic = true)
+        )
+        assertEquals(
+            "Merge selected pages", selectedPagesLabel(4, isArabic = false)
+        )
+        assertEquals(
+            "استخراج المحدد", selectedPagesLabel(1, isArabic = true)
+        )
+        assertEquals(
+            "Extract selected", selectedPagesLabel(0, isArabic = false)
+        )
     }
 
     @Test fun arabicOutputName() {

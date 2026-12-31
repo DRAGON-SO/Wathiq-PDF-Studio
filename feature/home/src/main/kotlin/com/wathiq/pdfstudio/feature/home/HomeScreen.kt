@@ -18,10 +18,11 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PictureAsPdf
-import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -42,7 +43,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -51,6 +51,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.wathiq.pdfstudio.core.common.model.ManagedDocument
 import com.wathiq.pdfstudio.core.common.preferences.AppLanguage
+import com.wathiq.pdfstudio.core.designsystem.theme.WathiqPalette
 import com.wathiq.pdfstudio.core.storage.uri.PdfShareIntentBuilder
 import com.wathiq.pdfstudio.core.storage.uri.SafeStorageManager
 import com.wathiq.pdfstudio.core.storage.uri.toDocumentUri
@@ -64,6 +65,7 @@ fun HomeScreen(
     onOpenCompress: () -> Unit,
     onOpenConvert: () -> Unit,
     onOpenOcr: () -> Unit,
+    onOpenScanner: () -> Unit,
     onOpenTranslate: () -> Unit,
     onOpenSettings: () -> Unit,
     viewModel: HomeViewModel = hiltViewModel()
@@ -148,13 +150,13 @@ fun HomeScreen(
                             modifier = Modifier
                                 .size(36.dp)
                                 .clip(RoundedCornerShape(11.dp))
-                                .background(Color(0xFF0A2540)),
+                                .background(WathiqPalette.Navy800),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Default.PictureAsPdf,
                                 contentDescription = null,
-                                tint = Color(0xFF2EC4B6),
+                                tint = WathiqPalette.Turquoise300,
                                 modifier = Modifier.size(21.dp)
                             )
                         }
@@ -205,7 +207,7 @@ fun HomeScreen(
                             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
                     ) {
                         Icon(
-                            imageVector = Icons.Default.Settings,
+                            imageVector = Icons.Outlined.Settings,
                             contentDescription = if (isArabic) "الإعدادات" else "Settings"
                         )
                     }
@@ -231,6 +233,7 @@ fun HomeScreen(
                 contentAlignment = Alignment.TopCenter
             ) {
                 LazyColumn(
+                    state = rememberLazyListState(),
                     modifier = Modifier
                         .fillMaxHeight()
                         .widthIn(max = 900.dp)
@@ -250,6 +253,7 @@ fun HomeScreen(
                             onOpenCompress = onOpenCompress,
                             onOpenConvert = onOpenConvert,
                             onOpenOcr = onOpenOcr,
+                            onOpenScanner = onOpenScanner,
                             onOpenTranslate = onOpenTranslate,
                             onImportPdf = {
                                 openDocumentLauncher.launch(SafeStorageManager.SUPPORTED_OPEN_MIME_TYPES)

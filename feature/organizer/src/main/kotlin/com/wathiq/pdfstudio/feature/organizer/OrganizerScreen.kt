@@ -10,7 +10,12 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.transformable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -19,10 +24,12 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
@@ -37,7 +44,17 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.ZoomOut
+import androidx.compose.material.icons.filled.ZoomIn
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
+import androidx.compose.material.icons.filled.FullscreenExit
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.automirrored.filled.MergeType
 import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.filled.Save
@@ -46,7 +63,6 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -62,29 +78,37 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
 import com.wathiq.pdfstudio.core.common.preferences.AppLanguage
 import com.wathiq.pdfstudio.core.pdfium.PdfiumActorException
@@ -98,6 +122,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -151,8 +176,13 @@ private fun OrganizerScreenContent(
     var pendingPlan by remember { mutableStateOf<List<OrganizerPage>?>(null) }
     var pendingName by remember { mutableStateOf("وثيق-جديد.pdf") }
     var showSplit by remember { mutableStateOf(false) }
+    var previewKey by remember { mutableStateOf<Long?>(null) }
+    var gridFullscreen by remember { mutableStateOf(false) }
     val passwordQueue = remember { mutableStateListOf<Uri>() }
     var passwordWrong by remember { mutableStateOf(false) }
+    // True while a picked batch is paused on a password prompt, so
+    // later files keep their picked order behind the protected one.
+    var awaitingPassword by remember { mutableStateOf(false) }
 
     fun t(ar: String, en: String) = if (isArabic) ar else en
 
@@ -177,68 +207,116 @@ private fun OrganizerScreenContent(
             ?: t("مستند.pdf", "document.pdf")
     }
 
-    fun addSource(uri: Uri, password: String?) {
-        // Multiple files may open concurrently; the actor FIFO
-        // serializes the native opens.
-        if (building) return
+    /**
+     * Opens one source and appends all its pages to the plan.
+     * Returns true when a password prompt was queued for [uri], so a
+     * picked batch can wait for it and keep the picked file order.
+     */
+    suspend fun openSource(uri: Uri, password: String?): Boolean {
+        if (building) return false
         openingCount++
-        scope.launch {
-            try {
-                val descriptor = withContext(NonCancellable + Dispatchers.IO) {
-                    context.contentResolver.openFileDescriptor(uri, "r")
-                } ?: throw PdfiumActorException(PdfiumError.FILE_UNAVAILABLE)
-                when (val result = PdfiumDocumentSession.openAsync(
-                    descriptor, password?.toByteArray(Charsets.UTF_8)
-                )) {
-                    is PdfiumOpenResult.Success -> {
-                        val source = OrganizerSource(
-                            id = nextId.getAndIncrement(),
-                            uri = uri,
-                            name = withContext(Dispatchers.IO) {
-                                displayName(uri)
-                            },
-                            session = result.session
-                        )
-                        sources.add(source)
-                        for (index in 0 until source.pageCount) {
-                            plan.add(
-                                OrganizerPage(
-                                    key = nextId.getAndIncrement(),
-                                    sourceId = source.id,
-                                    pageIndex = index
-                                )
-                            )
-                        }
+        try {
+            val name = withContext(Dispatchers.IO) { displayName(uri) }
+            val descriptor = withContext(NonCancellable + Dispatchers.IO) {
+                context.contentResolver.openFileDescriptor(uri, "r")
+            } ?: throw PdfiumActorException(PdfiumError.FILE_UNAVAILABLE)
+            when (val result = PdfiumDocumentSession.openAsync(
+                descriptor, password?.toByteArray(Charsets.UTF_8)
+            )) {
+                is PdfiumOpenResult.Success -> {
+                    if (result.session.pageCount <= 0) {
+                        // A page-less document can never contribute to
+                        // a merge; reject it instead of adding a dead
+                        // source chip.
+                        Thread {
+                            runCatching { result.session.close() }
+                        }.start()
                         passwordQueue.remove(uri)
                         passwordWrong = false
-                    }
-                    is PdfiumOpenResult.Failure -> {
-                        if (result.error ==
-                            PdfiumError.PASSWORD_REQUIRED_OR_INVALID
-                        ) {
-                            passwordWrong = password != null
-                            if (uri !in passwordQueue) passwordQueue.add(uri)
-                        } else {
-                            showMessage(
-                                t(
-                                    "تعذر فتح الملف (${result.error.name})",
-                                    "Could not open file (${result.error.name})"
-                                )
+                        showMessage(
+                            t(
+                                "تعذر إضافة «$name»: " +
+                                    organizerPdfErrorMessage(
+                                        PdfiumError.EMPTY_FILE, isArabic
+                                    ),
+                                "Could not add \"$name\": " +
+                                    organizerPdfErrorMessage(
+                                        PdfiumError.EMPTY_FILE, isArabic
+                                    )
                             )
-                        }
+                        )
+                        return false
                     }
+                    val source = OrganizerSource(
+                        id = nextId.getAndIncrement(),
+                        uri = uri,
+                        name = name,
+                        session = result.session
+                    )
+                    sources.add(source)
+                    for (index in 0 until source.pageCount) {
+                        plan.add(
+                            OrganizerPage(
+                                key = nextId.getAndIncrement(),
+                                sourceId = source.id,
+                                pageIndex = index
+                            )
+                        )
+                    }
+                    passwordQueue.remove(uri)
+                    passwordWrong = false
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                showMessage(
-                    t("تعذر فتح الملف", "Could not open file") +
-                        ": ${e.javaClass.simpleName}"
-                )
-            } finally {
-                openingCount--
+                is PdfiumOpenResult.Failure -> {
+                    if (result.error ==
+                        PdfiumError.PASSWORD_REQUIRED_OR_INVALID
+                    ) {
+                        passwordWrong = password != null
+                        if (uri !in passwordQueue) passwordQueue.add(uri)
+                        return true
+                    }
+                    showMessage(
+                        t(
+                            "تعذر فتح «$name»: " +
+                                organizerPdfErrorMessage(
+                                    result.error, isArabic
+                                ),
+                            "Could not open \"$name\": " +
+                                organizerPdfErrorMessage(
+                                    result.error, isArabic
+                                )
+                        )
+                    )
+                }
             }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: PdfiumActorException) {
+            val name = withContext(Dispatchers.IO) { displayName(uri) }
+            showMessage(
+                t(
+                    "تعذر فتح «$name»: " +
+                        organizerPdfErrorMessage(e.error, isArabic),
+                    "Could not open \"$name\": " +
+                        organizerPdfErrorMessage(e.error, isArabic)
+                )
+            )
+        } catch (e: Exception) {
+            val name = withContext(Dispatchers.IO) { displayName(uri) }
+            showMessage(
+                t(
+                    "تعذر فتح «$name»؛ تأكد أن الملف PDF سليم ويمكن الوصول إليه",
+                    "Could not open \"$name\"; check it is a valid, " +
+                        "accessible PDF"
+                )
+            )
+        } finally {
+            openingCount--
         }
+        return false
+    }
+
+    fun addSource(uri: Uri, password: String?) {
+        scope.launch { openSource(uri, password) }
     }
 
     val addFilesLauncher = rememberLauncherForActivityResult(
@@ -246,7 +324,23 @@ private fun OrganizerScreenContent(
     ) { uris ->
         // No persistable grant: sessions hold the descriptor, and
         // unreleased grants would consume the app's grant quota.
-        for (uri in uris) addSource(uri, password = null)
+        // Files open sequentially in picked order, so a full-file
+        // merge starts in exactly the order the user picked; a
+        // password prompt pauses the batch instead of letting later
+        // files jump ahead of the protected one.
+        scope.launch {
+            for (uri in uris) {
+                if (openSource(uri, password = null)) {
+                    awaitingPassword = true
+                    try {
+                        snapshotFlow { passwordQueue.toList() }
+                            .first { uri !in it }
+                    } finally {
+                        awaitingPassword = false
+                    }
+                }
+            }
+        }
     }
 
     fun startBuild(pages: List<OrganizerPage>, outputUri: Uri) {
@@ -339,10 +433,18 @@ private fun OrganizerScreenContent(
                     }
                 }
             } catch (e: Exception) {
+                val detail = (e as? PdfiumActorException)?.let {
+                    organizerPdfErrorMessage(it.error, isArabic)
+                } ?: t(
+                    "تحقق من مساحة التخزين وإذن الكتابة ثم حاول مجدداً",
+                    "check storage space and write permission, then retry"
+                )
                 showMessage(
-                    t("فشل إنشاء الملف", "Failed to create file") +
-                        ": ${(e as? PdfiumActorException)?.error?.name
-                            ?: e.javaClass.simpleName}"
+                    t(
+                        "فشل إنشاء الملف: $detail. لم تُعدَّل الملفات الأصلية",
+                        "Failed to create file: $detail. " +
+                            "Original files were not modified"
+                    )
                 )
                 runCatching {
                     withContext(NonCancellable + Dispatchers.IO) {
@@ -424,6 +526,8 @@ private fun OrganizerScreenContent(
     }
 
     val selectedCount = plan.count { it.selected }
+    val selectedSourceCount =
+        plan.filter { it.selected }.map { it.sourceId }.distinct().size
     val layoutDirection =
         if (isArabic) LayoutDirection.Rtl else LayoutDirection.Ltr
 
@@ -433,10 +537,10 @@ private fun OrganizerScreenContent(
         Scaffold(
             snackbarHost = { SnackbarHost(snackbar) },
             topBar = {
-                ToolTopBar(
+                if (!gridFullscreen) ToolTopBar(
                     title = t(
-                        "إدارة صفحات PDF",
-                        "PDF Page Management"
+                        "دمج وإدارة صفحات PDF",
+                        "Merge & Manage PDF Pages"
                     ),
                     icon = Icons.AutoMirrored.Filled.MergeType,
                     onNavigateBack = onNavigateBack,
@@ -449,7 +553,8 @@ private fun OrganizerScreenContent(
                                     arrayOf("application/pdf")
                                 )
                             },
-                            enabled = !opening && !building
+                            enabled = !opening && !building &&
+                                !awaitingPassword
                         ) {
                             Icon(
                                 Icons.Filled.Add,
@@ -466,17 +571,18 @@ private fun OrganizerScreenContent(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(innerPadding)
-                    .padding(horizontal = 12.dp)
+                    .padding(horizontal = 12.dp, vertical = 8.dp)
             ) {
                 if (sources.isEmpty()) {
                     EmptyState(
                         isArabic = isArabic,
-                        opening = opening,
+                        opening = opening || awaitingPassword,
                         onAdd = {
                             addFilesLauncher.launch(arrayOf("application/pdf"))
                         }
                     )
                 } else {
+                    if (!gridFullscreen) {
                     SourceChips(
                         sources = sources,
                         enabled = !building && !opening,
@@ -489,12 +595,20 @@ private fun OrganizerScreenContent(
                             }.start()
                         }
                     )
-                    Spacer(Modifier.height(8.dp))
-                    ActionBar(
+                    Spacer(Modifier.height(6.dp))
+                    // Counts and every option live at the top as
+                    // labelled icons; the preview below is the main
+                    // area. No build/edit while picked files are
+                    // still opening or paused on a password: the
+                    // plan would be silently incomplete.
+                    TopControlPanel(
                         isArabic = isArabic,
-                        enabled = !building,
+                        enabled = !building && !opening &&
+                            !awaitingPassword,
+                        sourceCount = sources.size,
                         pageCount = plan.size,
                         selectedCount = selectedCount,
+                        selectedSourceCount = selectedSourceCount,
                         onSelectAll = {
                             for (i in plan.indices) {
                                 plan[i] = plan[i].copy(selected = true)
@@ -522,7 +636,16 @@ private fun OrganizerScreenContent(
                         onExtractSelected = {
                             requestBuild(
                                 plan.filter { it.selected },
-                                "مستخرج", "extracted"
+                                if (selectedSourceCount > 1) {
+                                    "صفحات-مدمجة"
+                                } else {
+                                    "مستخرج"
+                                },
+                                if (selectedSourceCount > 1) {
+                                    "merged-pages"
+                                } else {
+                                    "extracted"
+                                }
                             )
                         },
                         onBuildAll = {
@@ -533,49 +656,146 @@ private fun OrganizerScreenContent(
                             )
                         }
                     )
+                    }
                     Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = t(
-                            "اضغط لتحديد صفحة، واضغط مطولاً واسحب لإعادة الترتيب. " +
-                                "الحذف والتدوير يطبقان على النسخة الناتجة فقط.",
-                            "Tap to select, long-press and drag to reorder. " +
-                                "Delete/rotate apply to the output only."
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Text(
-                        text = t(
-                            "الملف الناتج غير مشفر حتى لو كان المصدر محمياً، " +
-                                "وقد لا تنتقل العلامات المرجعية وحقول النماذج " +
-                                "والتوقيعات الرقمية.",
-                            "The output is unencrypted even if a source was " +
-                                "protected; bookmarks, form fields and " +
-                                "digital signatures may not carry over."
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.error
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    PageGrid(
-                        plan = plan,
-                        sources = sources,
-                        thumbnails = thumbnails,
-                        enabled = !building,
-                        isArabic = isArabic,
-                        onToggle = { index ->
-                            plan[index] =
-                                plan[index].copy(selected = !plan[index].selected)
-                        },
-                        onMove = { from, to ->
-                            val moved = moveItem(plan.toList(), from, to)
-                            plan.clear()
-                            plan.addAll(moved)
+                    // Preview is the main area: directly under the
+                    // top counts/options, taking every remaining dp
+                    // with large cells.
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            t("معاينة الصفحات", "Page preview"),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            t(
+                                "اضغط الصفحة لمعاينتها • علامة الصح للتحديد • " +
+                                    "اضغط مطولاً واسحب للترتيب",
+                                "Tap a page to preview \u2022 tick to select " +
+                                    "\u2022 long-press & drag to reorder"
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        IconButton(
+                            onClick = { gridFullscreen = !gridFullscreen },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                if (gridFullscreen) {
+                                    Icons.Filled.FullscreenExit
+                                } else {
+                                    Icons.Filled.Fullscreen
+                                },
+                                contentDescription = if (gridFullscreen) {
+                                    t(
+                                        "الخروج من ملء الشاشة",
+                                        "Exit full screen"
+                                    )
+                                } else {
+                                    t(
+                                        "عرض الصفحات ملء الشاشة",
+                                        "Show pages full screen"
+                                    )
+                                },
+                                tint = MaterialTheme.colorScheme.secondary
+                            )
                         }
-                    )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    if (plan.isEmpty()) {
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
+                            border = androidx.compose.foundation.BorderStroke(
+                                1.dp,
+                                MaterialTheme.colorScheme.outlineVariant
+                            )
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 20.dp, vertical = 18.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    t(
+                                        "لا توجد صفحات في الخطة. أضف ملفاً " +
+                                            "آخر أو أزل ملفاً وأعد إضافته.",
+                                        "No pages in the plan. Add another " +
+                                            "file, or remove and re-add one."
+                                    ),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme
+                                        .onSurfaceVariant,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                        Spacer(Modifier.weight(1f))
+                    } else {
+                        PageGrid(
+                            plan = plan,
+                            sources = sources,
+                            thumbnails = thumbnails,
+                            enabled = !building,
+                            isArabic = isArabic,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f),
+                            onToggle = { index ->
+                                plan[index] = plan[index].copy(
+                                    selected = !plan[index].selected
+                                )
+                            },
+                            onOpenPreview = { key -> previewKey = key },
+                            onMove = { from, to ->
+                                val moved = moveItem(plan.toList(), from, to)
+                                plan.clear()
+                                plan.addAll(moved)
+                            }
+                        )
+                    }
+                    if (!gridFullscreen) {
+                        Spacer(Modifier.height(6.dp))
+                        GuidanceNote(isArabic = isArabic)
+                    }
                 }
             }
         }
+    }
+
+    val openPreviewKey = previewKey
+    if (openPreviewKey != null) {
+        PagePreviewDialog(
+            plan = plan,
+            sources = sources,
+            initialKey = openPreviewKey,
+            isArabic = isArabic,
+            enabled = !building,
+            onClose = { previewKey = null },
+            onToggle = { key ->
+                val i = plan.indexOfFirst { it.key == key }
+                if (i >= 0) {
+                    plan[i] = plan[i].copy(selected = !plan[i].selected)
+                }
+            },
+            onRotate = { key ->
+                val i = plan.indexOfFirst { it.key == key }
+                if (i >= 0) {
+                    plan[i] = plan[i].copy(
+                        rotationDeltaQuarterTurns =
+                            (plan[i].rotationDeltaQuarterTurns + 1) % 4
+                    )
+                }
+            }
+        )
     }
 
     if (building) {
@@ -629,6 +849,10 @@ private fun OrganizerScreenContent(
     val pwdUri = passwordQueue.firstOrNull()
     if (pwdUri != null) {
         var input by remember(pwdUri, passwordWrong) { mutableStateOf("") }
+        var pwdName by remember(pwdUri) { mutableStateOf("") }
+        LaunchedEffect(pwdUri) {
+            pwdName = withContext(Dispatchers.IO) { displayName(pwdUri) }
+        }
         AlertDialog(
             onDismissRequest = { passwordQueue.remove(pwdUri) },
             title = {
@@ -638,8 +862,10 @@ private fun OrganizerScreenContent(
                 Column {
                     Text(
                         t(
-                            "أدخل كلمة مرور المستند لفتحه.",
-                            "Enter the document password to open it."
+                            "أدخل كلمة مرور «$pwdName» لفتحه " +
+                                "وإضافته بترتيبه بين الملفات المختارة.",
+                            "Enter the password for \"$pwdName\" to open " +
+                                "it in its picked position."
                         )
                     )
                     Spacer(Modifier.height(8.dp))
@@ -696,18 +922,25 @@ private fun EmptyState(isArabic: Boolean, opening: Boolean, onAdd: () -> Unit) {
         )
         Spacer(Modifier.height(18.dp))
         Text(
-            if (isArabic) "إدارة صفحات PDF" else "PDF Page Management",
+            if (isArabic) {
+                "دمج وإدارة صفحات PDF"
+            } else {
+                "Merge & Manage PDF Pages"
+            },
             style = MaterialTheme.typography.titleLarge
         )
         Spacer(Modifier.height(8.dp))
         Text(
             if (isArabic) {
-                "أضف ملف PDF واحداً أو أكثر لدمج الصفحات أو تقسيمها أو " +
-                    "استخراجها أو إعادة ترتيبها أو حذفها أو تدويرها. " +
+                "أضف ملفات PDF لدمجها كاملة بترتيب اختيارها، أو حدّد " +
+                    "صفحات من ملفات مختلفة وادمجها، مع إعادة الترتيب " +
+                    "والتقسيم والاستخراج والحذف والتدوير قبل الإنشاء. " +
                     "الملفات الأصلية لا تُعدَّل أبداً."
             } else {
-                "Add one or more PDFs to merge, split, extract, reorder, " +
-                    "delete or rotate pages. Originals are never modified."
+                "Add PDFs to merge them whole in picked order, or select " +
+                    "pages from different files and merge those, with " +
+                    "reorder, split, extract, delete and rotate before " +
+                    "creating. Originals are never modified."
             },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -735,51 +968,92 @@ private fun SourceChips(
     isArabic: Boolean,
     onRemove: (OrganizerSource) -> Unit
 ) {
-    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    LazyRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        contentPadding = PaddingValues(vertical = 2.dp)
+    ) {
         items(sources, key = { it.id }) { source ->
-            AssistChip(
-                onClick = {},
-                enabled = enabled,
-                label = {
-                    Text(
-                        "${source.name} (${source.pageCount})",
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                },
-                leadingIcon = {
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = androidx.compose.foundation.BorderStroke(
+                    1.dp, MaterialTheme.colorScheme.outlineVariant
+                ),
+                shadowElevation = 1.dp
+            ) {
+                Row(
+                    modifier = Modifier
+                        .widthIn(max = 264.dp)
+                        .padding(start = 10.dp, end = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Icon(
                         Icons.Filled.FileOpen,
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.secondary,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(17.dp)
                     )
-                },
-                trailingIcon = {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        source.name,
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(7.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer
+                    ) {
+                        Text(
+                            "${source.pageCount}",
+                            modifier = Modifier.padding(
+                                horizontal = 6.dp, vertical = 1.dp
+                            ),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme
+                                .onSecondaryContainer
+                        )
+                    }
                     IconButton(
                         onClick = { onRemove(source) },
                         enabled = enabled,
-                        modifier = Modifier.size(28.dp)
+                        modifier = Modifier.size(48.dp)
                     ) {
                         Icon(
                             Icons.Filled.Close,
                             contentDescription =
-                                if (isArabic) "إزالة" else "Remove",
-                            modifier = Modifier.size(16.dp)
+                                if (isArabic) {
+                                    "إزالة ${source.name}"
+                                } else {
+                                    "Remove ${source.name}"
+                                },
+                            modifier = Modifier.size(17.dp)
                         )
                     }
                 }
-            )
+            }
         }
     }
 }
 
+/**
+ * Top control panel: one compact row of labelled count icons
+ * (files / pages / selected / select-all toggle), then one row of
+ * labelled option icons (rotate / delete / split / merge selected /
+ * merge all). Equal weights only — no horizontal scrolling — so
+ * nothing is clipped in RTL/LTR or under large fonts; short visible
+ * labels carry the full action in their accessibility description.
+ */
 @Composable
-private fun ActionBar(
+private fun TopControlPanel(
     isArabic: Boolean,
     enabled: Boolean,
+    sourceCount: Int,
     pageCount: Int,
     selectedCount: Int,
+    selectedSourceCount: Int,
     onSelectAll: () -> Unit,
     onSelectNone: () -> Unit,
     onRotateSelected: () -> Unit,
@@ -789,6 +1063,7 @@ private fun ActionBar(
     onBuildAll: () -> Unit
 ) {
     fun t(ar: String, en: String) = if (isArabic) ar else en
+    val allSelected = pageCount > 0 && selectedCount == pageCount
     Surface(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
@@ -798,80 +1073,560 @@ private fun ActionBar(
         ),
         shadowElevation = 1.dp
     ) {
-    Column(
-        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Row(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically
+        Column(
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Text(
-                t(
-                    "الصفحات: $pageCount — المحدد: $selectedCount",
-                    "Pages: $pageCount — selected: $selectedCount"
-                ),
-                style = MaterialTheme.typography.labelLarge
-            )
-            Spacer(Modifier.weight(1f))
-            TextButton(onClick = onSelectAll, enabled = enabled) {
-                Text(t("تحديد الكل", "Select all"))
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                StatItem(
+                    icon = Icons.Filled.FileOpen,
+                    value = "$sourceCount",
+                    label = t("ملفات", "Files"),
+                    description = t(
+                        "عدد الملفات: $sourceCount",
+                        "File count: $sourceCount"
+                    ),
+                    modifier = Modifier.weight(1f)
+                )
+                StatItem(
+                    icon = Icons.Filled.Description,
+                    value = "$pageCount",
+                    label = t("صفحات", "Pages"),
+                    description = t(
+                        "عدد الصفحات: $pageCount",
+                        "Page count: $pageCount"
+                    ),
+                    modifier = Modifier.weight(1f)
+                )
+                StatItem(
+                    icon = Icons.Filled.CheckCircle,
+                    value = "$selectedCount",
+                    label = t("محدد", "Selected"),
+                    description = t(
+                        "الصفحات المحددة: $selectedCount",
+                        "Selected pages: $selectedCount"
+                    ),
+                    highlighted = selectedCount > 0,
+                    modifier = Modifier.weight(1f)
+                )
+                OptionItem(
+                    icon = Icons.Filled.DoneAll,
+                    label = if (allSelected) {
+                        t("إلغاء التحديد", "Clear")
+                    } else {
+                        t("تحديد الكل", "Select all")
+                    },
+                    description = if (allSelected) {
+                        t("إلغاء تحديد كل الصفحات", "Clear selection")
+                    } else {
+                        t("تحديد كل الصفحات", "Select all pages")
+                    },
+                    enabled = enabled && pageCount > 0,
+                    highlighted = allSelected,
+                    modifier = Modifier.weight(1.2f),
+                    onClick = if (allSelected) onSelectNone else onSelectAll
+                )
             }
-            TextButton(
-                onClick = onSelectNone,
-                enabled = enabled && selectedCount > 0
-            ) { Text(t("إلغاء التحديد", "Clear")) }
-        }
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            item {
-                FilledTonalButton(
-                    onClick = onRotateSelected,
-                    enabled = enabled && selectedCount > 0
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.RotateRight, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text(t("تدوير المحدد", "Rotate"))
-                }
-            }
-            item {
-                FilledTonalButton(
-                    onClick = onDeleteSelected,
-                    enabled = enabled && selectedCount > 0
-                ) {
-                    Icon(Icons.Filled.Delete, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text(t("حذف المحدد", "Delete"))
-                }
-            }
-            item {
-                OutlinedButton(onClick = onSplit, enabled = enabled) {
-                    Icon(Icons.Filled.ContentCut, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text(t("تقسيم نطاق", "Split range"))
-                }
-            }
-            item {
-                OutlinedButton(
-                    onClick = onExtractSelected,
-                    enabled = enabled && selectedCount > 0
-                ) {
-                    Icon(Icons.Filled.Save, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text(t("استخراج المحدد", "Extract"))
-                }
-            }
-            item {
-                Button(
-                    onClick = onBuildAll,
-                    enabled = enabled && pageCount > 0
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.MergeType, contentDescription = null)
-                    Spacer(Modifier.width(6.dp))
-                    Text(t("إنشاء الملف الناتج", "Create output"))
-                }
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OptionItem(
+                    icon = Icons.AutoMirrored.Filled.RotateRight,
+                    label = t("تدوير", "Rotate"),
+                    description = t(
+                        "تدوير الصفحات المحددة", "Rotate selected pages"
+                    ),
+                    enabled = enabled && selectedCount > 0,
+                    modifier = Modifier.weight(1f),
+                    onClick = onRotateSelected
+                )
+                OptionItem(
+                    icon = Icons.Filled.Delete,
+                    label = t("حذف", "Delete"),
+                    description = t(
+                        "حذف الصفحات المحددة من الناتج",
+                        "Delete selected pages from output"
+                    ),
+                    enabled = enabled && selectedCount > 0,
+                    modifier = Modifier.weight(1f),
+                    onClick = onDeleteSelected
+                )
+                OptionItem(
+                    icon = Icons.Filled.ContentCut,
+                    label = t("تقسيم", "Split"),
+                    description = t(
+                        "تقسيم حسب نطاق صفحات", "Split by page range"
+                    ),
+                    enabled = enabled,
+                    modifier = Modifier.weight(1f),
+                    onClick = onSplit
+                )
+                OptionItem(
+                    icon = Icons.Filled.Save,
+                    label = if (selectedSourceCount > 1) {
+                        t("دمج المحدد", "Merge sel.")
+                    } else {
+                        t("استخراج", "Extract")
+                    },
+                    description = selectedPagesLabel(
+                        selectedSourceCount, isArabic
+                    ),
+                    enabled = enabled && selectedCount > 0,
+                    primary = true,
+                    modifier = Modifier.weight(1.2f),
+                    onClick = onExtractSelected
+                )
+                OptionItem(
+                    icon = Icons.AutoMirrored.Filled.MergeType,
+                    label = if (sourceCount > 1) {
+                        t("دمج الكل", "Merge all")
+                    } else {
+                        t("إنشاء", "Create")
+                    },
+                    description = buildAllLabel(sourceCount, isArabic),
+                    enabled = enabled && pageCount > 0,
+                    primary = true,
+                    modifier = Modifier.weight(1.2f),
+                    onClick = onBuildAll
+                )
             }
         }
     }
+}
+
+@Composable
+private fun StatItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    value: String,
+    label: String,
+    description: String,
+    modifier: Modifier = Modifier,
+    highlighted: Boolean = false
+) {
+    Column(
+        modifier = modifier
+            .heightIn(min = 48.dp)
+            .semantics(mergeDescendants = true) {
+                contentDescription = description
+            }
+            .padding(vertical = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                icon,
+                contentDescription = null,
+                tint = if (highlighted) {
+                    MaterialTheme.colorScheme.secondary
+                } else {
+                    MaterialTheme.colorScheme.primary
+                },
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                value,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1
+            )
+        }
+        Text(
+            label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun OptionItem(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    description: String,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    primary: Boolean = false,
+    highlighted: Boolean = false,
+    onClick: () -> Unit
+) {
+    val container = when {
+        !enabled -> MaterialTheme.colorScheme.surfaceContainerLow
+        primary -> MaterialTheme.colorScheme.primary
+        highlighted -> MaterialTheme.colorScheme.secondaryContainer
+        else -> MaterialTheme.colorScheme.secondaryContainer
+            .copy(alpha = 0.55f)
+    }
+    val content = when {
+        !enabled -> MaterialTheme.colorScheme.onSurfaceVariant
+            .copy(alpha = 0.55f)
+        primary -> MaterialTheme.colorScheme.onPrimary
+        else -> MaterialTheme.colorScheme.onSecondaryContainer
+    }
+    Surface(
+        modifier = modifier
+            .heightIn(min = 52.dp)
+            .semantics(mergeDescendants = true) {
+                contentDescription = description
+            }
+            .clickable(
+                enabled = enabled,
+                role = Role.Button,
+                onClickLabel = description,
+                onClick = onClick
+            ),
+        shape = RoundedCornerShape(12.dp),
+        color = container,
+        contentColor = content
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 2.dp, vertical = 5.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                icon,
+                contentDescription = null,
+                modifier = Modifier.size(20.dp)
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                label,
+                style = MaterialTheme.typography.labelMedium,
+                textAlign = TextAlign.Center,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+/** One short warning line under the preview. */
+@Composable
+private fun GuidanceNote(isArabic: Boolean) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 2.dp),
+        verticalAlignment = Alignment.Top,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Icon(
+            Icons.Filled.Info,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.secondary,
+            modifier = Modifier
+                .padding(top = 1.dp)
+                .size(16.dp)
+        )
+        Text(
+            if (isArabic) {
+                "الأصلية لا تُعدَّل. الناتج غير مشفر، وقد لا تنتقل " +
+                    "العلامات والنماذج والتوقيعات."
+            } else {
+                "Originals are untouched. Output is unencrypted; " +
+                    "bookmarks, forms and signatures may not carry over."
+            },
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+/**
+ * Individual large preview of one planned page: previous/next,
+ * pinch + button zoom, select and rotate for this page, its own
+ * full-screen mode hiding the bars, and a clear close. Selection and
+ * rotation write back to the same plan items as the grid.
+ */
+@Composable
+private fun PagePreviewDialog(
+    plan: List<OrganizerPage>,
+    sources: List<OrganizerSource>,
+    initialKey: Long,
+    isArabic: Boolean,
+    enabled: Boolean,
+    onClose: () -> Unit,
+    onToggle: (Long) -> Unit,
+    onRotate: (Long) -> Unit
+) {
+    fun t(ar: String, en: String) = if (isArabic) ar else en
+    var currentKey by remember(initialKey) { mutableStateOf(initialKey) }
+    var fullscreen by remember { mutableStateOf(false) }
+    var scale by remember(currentKey) { mutableFloatStateOf(1f) }
+    var offset by remember(currentKey) { mutableStateOf(Offset.Zero) }
+    val index = plan.indexOfFirst { it.key == currentKey }
+    val page = plan.getOrNull(index)
+    LaunchedEffect(page == null) {
+        if (page == null) onClose()
+    }
+    if (page == null) return
+    val source = sources.firstOrNull { it.id == page.sourceId }
+    var bitmap by remember(currentKey) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(currentKey, source) {
+        bitmap = null
+        val session = source?.session ?: return@LaunchedEffect
+        bitmap = runCatching {
+            val size = session.pageSize(page.pageIndex)
+            val width = 1080
+            val height = (width * size.heightPoints / size.widthPoints)
+                .roundToInt().coerceIn(160, 2160)
+            val pixels = session.renderPage(page.pageIndex, width, height)
+            Bitmap.createBitmap(
+                pixels.argbPixels, width, height, Bitmap.Config.ARGB_8888
+            )
+        }.getOrNull()
+    }
+    val transformState = rememberTransformableState {
+            zoomChange, panChange, _ ->
+        scale = (scale * zoomChange).coerceIn(1f, 4f)
+        offset = if (scale <= 1f) Offset.Zero else offset + panChange
+    }
+    Dialog(
+        onDismissRequest = onClose,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+      androidx.compose.runtime.CompositionLocalProvider(
+        LocalLayoutDirection provides
+            if (isArabic) LayoutDirection.Rtl else LayoutDirection.Ltr
+      ) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = MaterialTheme.colorScheme.background
+        ) {
+            Column(Modifier.fillMaxSize()) {
+                if (!fullscreen) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 4.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(
+                            onClick = onClose,
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.Close,
+                                contentDescription = t(
+                                    "إغلاق المعاينة", "Close preview"
+                                )
+                            )
+                        }
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                t(
+                                    "صفحة ${index + 1} من ${plan.size}",
+                                    "Page ${index + 1} of ${plan.size}"
+                                ),
+                                style = MaterialTheme.typography.titleSmall,
+                                maxLines = 1
+                            )
+                            Text(
+                                source?.name ?: "",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme
+                                    .onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        IconButton(
+                            onClick = { onToggle(page.key) },
+                            enabled = enabled,
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                if (page.selected) {
+                                    Icons.Filled.CheckCircle
+                                } else {
+                                    Icons.Filled.RadioButtonUnchecked
+                                },
+                                contentDescription = if (page.selected) {
+                                    t(
+                                        "إلغاء تحديد هذه الصفحة",
+                                        "Deselect this page"
+                                    )
+                                } else {
+                                    t(
+                                        "تحديد هذه الصفحة",
+                                        "Select this page"
+                                    )
+                                },
+                                tint = MaterialTheme.colorScheme.secondary
+                            )
+                        }
+                        IconButton(
+                            onClick = { onRotate(page.key) },
+                            enabled = enabled,
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.RotateRight,
+                                contentDescription = t(
+                                    "تدوير هذه الصفحة", "Rotate this page"
+                                )
+                            )
+                        }
+                        IconButton(
+                            onClick = { fullscreen = true },
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.Fullscreen,
+                                contentDescription = t(
+                                    "معاينة ملء الشاشة",
+                                    "Full-screen preview"
+                                )
+                            )
+                        }
+                    }
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f)
+                        .background(
+                            MaterialTheme.colorScheme.surfaceContainerLow
+                        )
+                        .transformable(transformState),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val bmp = bitmap
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = t(
+                                "معاينة صفحة ${page.pageIndex + 1} من " +
+                                    "${source?.name ?: ""}",
+                                "Preview of page ${page.pageIndex + 1} " +
+                                    "of ${source?.name ?: ""}"
+                            ),
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(10.dp)
+                                .graphicsLayer {
+                                    scaleX = scale
+                                    scaleY = scale
+                                    translationX = offset.x
+                                    translationY = offset.y
+                                    rotationZ =
+                                        page.rotationDeltaQuarterTurns * 90f
+                                },
+                            contentScale = ContentScale.Fit
+                        )
+                    } else {
+                        CircularProgressIndicator(Modifier.size(36.dp))
+                    }
+                    if (fullscreen) {
+                        Button(
+                            onClick = { fullscreen = false },
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(12.dp)
+                                .heightIn(min = 48.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.FullscreenExit,
+                                contentDescription = null
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                t(
+                                    "الخروج من ملء الشاشة",
+                                    "Exit full screen"
+                                )
+                            )
+                        }
+                    }
+                }
+                if (!fullscreen) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                plan.getOrNull(index - 1)?.let {
+                                    currentKey = it.key
+                                }
+                            },
+                            enabled = index > 0,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = null
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(t("السابق", "Previous"))
+                        }
+                        IconButton(
+                            onClick = {
+                                scale = (scale - 0.5f).coerceAtLeast(1f)
+                                if (scale <= 1f) offset = Offset.Zero
+                            },
+                            enabled = scale > 1f,
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.ZoomOut,
+                                contentDescription = t(
+                                    "تصغير", "Zoom out"
+                                )
+                            )
+                        }
+                        Text(
+                            "${(scale * 100).roundToInt()}%",
+                            style = MaterialTheme.typography.labelLarge,
+                            modifier = Modifier.widthIn(min = 48.dp),
+                            textAlign = TextAlign.Center
+                        )
+                        IconButton(
+                            onClick = {
+                                scale = (scale + 0.5f).coerceAtMost(4f)
+                            },
+                            enabled = scale < 4f,
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            Icon(
+                                Icons.Filled.ZoomIn,
+                                contentDescription = t("تكبير", "Zoom in")
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                plan.getOrNull(index + 1)?.let {
+                                    currentKey = it.key
+                                }
+                            },
+                            enabled = index < plan.lastIndex,
+                            modifier = Modifier
+                                .weight(1f)
+                                .heightIn(min = 48.dp)
+                        ) {
+                            Text(t("التالي", "Next"))
+                            Spacer(Modifier.width(4.dp))
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowForward,
+                                contentDescription = null
+                            )
+                        }
+                    }
+                }
+            }
+        }
+      }
     }
 }
 
@@ -882,7 +1637,9 @@ private fun PageGrid(
     thumbnails: MutableMap<Long, Bitmap>,
     enabled: Boolean,
     isArabic: Boolean,
+    modifier: Modifier = Modifier,
     onToggle: (Int) -> Unit,
+    onOpenPreview: (Long) -> Unit,
     onMove: (Int, Int) -> Unit
 ) {
     val gridState = rememberLazyGridState()
@@ -891,11 +1648,12 @@ private fun PageGrid(
     val byId = remember(sources.toList()) { sources.associateBy { it.id } }
 
     LazyVerticalGrid(
-        columns = GridCells.Adaptive(minSize = 104.dp),
+        columns = GridCells.Adaptive(minSize = 132.dp),
         state = gridState,
-        modifier = Modifier.fillMaxSize(),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        modifier = modifier,
+        contentPadding = PaddingValues(bottom = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         itemsIndexed(plan, key = { _, page -> page.key }) { index, page ->
             val source = byId[page.sourceId]
@@ -907,6 +1665,11 @@ private fun PageGrid(
                 session = source?.session,
                 thumbnails = thumbnails,
                 isArabic = isArabic,
+                enabled = enabled,
+                onToggle = {
+                    val current = plan.indexOfFirst { it.key == page.key }
+                    if (current >= 0) onToggle(current)
+                },
                 modifier = Modifier
                     .zIndex(if (isDragging) 1f else 0f)
                     .offset {
@@ -984,9 +1747,20 @@ private fun PageGrid(
                             }
                         )
                     }
+                    .semantics {
+                        selected = page.selected
+                        contentDescription = if (isArabic) {
+                            "معاينة صفحة ${page.pageIndex + 1} من " +
+                                "${source?.name ?: ""}" +
+                                if (page.selected) "، محددة" else ""
+                        } else {
+                            "Preview page ${page.pageIndex + 1} of " +
+                                "${source?.name ?: ""}" +
+                                if (page.selected) ", selected" else ""
+                        }
+                    }
                     .clickable(enabled = enabled) {
-                        val current = plan.indexOfFirst { it.key == page.key }
-                        if (current >= 0) onToggle(current)
+                        onOpenPreview(page.key)
                     }
             )
         }
@@ -1001,6 +1775,8 @@ private fun PageCell(
     session: PdfiumDocumentSession?,
     thumbnails: MutableMap<Long, Bitmap>,
     isArabic: Boolean,
+    enabled: Boolean,
+    onToggle: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var bitmap by remember(page.key) { mutableStateOf(thumbnails[page.key]) }
@@ -1008,9 +1784,9 @@ private fun PageCell(
         if (bitmap == null && session != null) {
             val rendered = runCatching {
                 val size = session.pageSize(page.pageIndex)
-                val width = 220
+                val width = 360
                 val height = (width * size.heightPoints / size.widthPoints)
-                    .roundToInt().coerceIn(40, 440)
+                    .roundToInt().coerceIn(64, 720)
                 val pixels = session.renderPage(page.pageIndex, width, height)
                 Bitmap.createBitmap(
                     pixels.argbPixels, width, height, Bitmap.Config.ARGB_8888
@@ -1032,7 +1808,7 @@ private fun PageCell(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
             .border(
-                width = if (page.selected) 2.5.dp else 1.dp,
+                width = if (page.selected) 3.dp else 1.dp,
                 color = borderColor,
                 shape = RoundedCornerShape(14.dp)
             ),
@@ -1045,7 +1821,7 @@ private fun PageCell(
                 modifier = Modifier
                     .fillMaxWidth()
                     .aspectRatio(0.72f)
-                    .background(Color.White),
+                    .background(MaterialTheme.colorScheme.surfaceContainerLowest),
                 contentAlignment = Alignment.Center
             ) {
                 val bmp = bitmap
@@ -1064,18 +1840,37 @@ private fun PageCell(
                 } else {
                     CircularProgressIndicator(Modifier.size(22.dp))
                 }
-                if (page.selected) {
+                IconButton(
+                    onClick = onToggle,
+                    enabled = enabled,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(48.dp)
+                ) {
                     Icon(
-                        Icons.Filled.CheckCircle,
-                        contentDescription =
-                            if (isArabic) "محددة" else "Selected",
+                        if (page.selected) {
+                            Icons.Filled.CheckCircle
+                        } else {
+                            Icons.Filled.RadioButtonUnchecked
+                        },
+                        contentDescription = if (page.selected) {
+                            if (isArabic) {
+                                "إلغاء تحديد صفحة ${page.pageIndex + 1}"
+                            } else {
+                                "Deselect page ${page.pageIndex + 1}"
+                            }
+                        } else {
+                            if (isArabic) {
+                                "تحديد صفحة ${page.pageIndex + 1}"
+                            } else {
+                                "Select page ${page.pageIndex + 1}"
+                            }
+                        },
                         tint = MaterialTheme.colorScheme.secondary,
                         modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(5.dp)
-                            .size(23.dp)
+                            .size(26.dp)
                             .background(
-                                Color.White,
+                                MaterialTheme.colorScheme.surface,
                                 androidx.compose.foundation.shape.CircleShape
                             )
                     )
@@ -1125,6 +1920,7 @@ private fun PageCell(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SplitDialog(
     isArabic: Boolean,
@@ -1146,8 +1942,11 @@ private fun SplitDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 if (sources.size > 1) {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(sources, key = { it.id }) { candidate ->
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        for (candidate in sources) {
                             AssistChip(
                                 onClick = { sourceId = candidate.id },
                                 label = {

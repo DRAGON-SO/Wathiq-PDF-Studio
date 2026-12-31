@@ -286,6 +286,176 @@ internal fun isValidPdfiumBuildPlan(
     return total > 0
 }
 
+/**
+ * Page size for a PDF created from JPEG pages (scanner output).
+ *
+ * [A4_FIT] puts every image on an A4 page (595.28 x 841.89 pt,
+ * landscape when the image is landscape), scaled to fit inside the
+ * page preserving aspect ratio and centred; nothing is cropped and
+ * the JPEG itself is embedded unchanged, so its resolution is fully
+ * preserved regardless of the display size. [ORIGINAL_POINTS] makes
+ * the page exactly `widthPx` x `heightPx` points (1 px = 1 pt =
+ * 1/72 inch) with the image filling it edge to edge.
+ */
+enum class PdfiumJpegPageSizeMode { A4_FIT, ORIGINAL_POINTS }
+
+/** Caps for one JPEG-to-PDF creation; exceeding them rejects the call. */
+internal const val PDFIUM_JPEG_PDF_MAX_PAGES = 1_000
+internal const val PDFIUM_JPEG_PDF_MAX_JPEG_BYTES_PER_PAGE = 64 * 1024 * 1024
+internal const val PDFIUM_JPEG_PDF_MAX_TOTAL_JPEG_BYTES = 256L * 1024 * 1024
+internal const val PDFIUM_JPEG_PDF_MAX_DIMENSION_PX = 50_000
+internal const val PDFIUM_JPEG_PDF_MAX_PIXELS_PER_PAGE = 100_000_000L
+
+/** Largest page side in PDF points (200 inch, the PDF user-unit limit). */
+internal const val PDFIUM_JPEG_PDF_MAX_PAGE_POINTS = 14_400f
+
+/** A4 in PDF points: 210 x 297 mm at 72 pt/inch. */
+internal const val PDFIUM_A4_WIDTH_POINTS = 595.2756f
+internal const val PDFIUM_A4_HEIGHT_POINTS = 841.8898f
+
+/**
+ * One JPEG page for [PdfiumDocumentSession.createPdfFromJpegs]. The
+ * [jpeg] bytes are embedded as-is as a DCTDecode image stream: never
+ * decoded, re-encoded or recompressed, so quality is exactly the
+ * caller's. [widthPx]/[heightPx] must be the JPEG's real pixel
+ * dimensions (the native layer verifies them against the JPEG
+ * header and rejects a mismatch instead of stretching the image).
+ * EXIF orientation is not applied by PDF: pass an already-upright
+ * JPEG (e.g. re-encoded from the oriented bitmap) with matching
+ * dimensions. The array is copied on submission, so the caller may
+ * reuse it afterwards; it must not mutate it concurrently with the
+ * submission itself.
+ */
+class PdfiumJpegPage(
+    val jpeg: ByteArray,
+    val widthPx: Int,
+    val heightPx: Int
+) {
+    init {
+        require(widthPx in 1..PDFIUM_JPEG_PDF_MAX_DIMENSION_PX) {
+            "Invalid JPEG page width"
+        }
+        require(heightPx in 1..PDFIUM_JPEG_PDF_MAX_DIMENSION_PX) {
+            "Invalid JPEG page height"
+        }
+        require(
+            widthPx.toLong() * heightPx.toLong() <=
+                PDFIUM_JPEG_PDF_MAX_PIXELS_PER_PAGE
+        ) { "JPEG page has too many pixels" }
+        require(
+            jpeg.size in 4..PDFIUM_JPEG_PDF_MAX_JPEG_BYTES_PER_PAGE &&
+                jpeg[0] == 0xFF.toByte() && jpeg[1] == 0xD8.toByte()
+        ) { "JPEG page bytes are not a bounded JPEG" }
+    }
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is PdfiumJpegPage) return false
+        return widthPx == other.widthPx && heightPx == other.heightPx &&
+            jpeg.contentEquals(other.jpeg)
+    }
+
+    override fun hashCode(): Int {
+        var result = jpeg.contentHashCode()
+        result = 31 * result + widthPx
+        result = 31 * result + heightPx
+        return result
+    }
+}
+
+/**
+ * True when [pages] is within the JPEG-to-PDF caps for [mode].
+ * Per-page invariants are re-checked because the byte arrays are
+ * mutable and may have changed after [PdfiumJpegPage] construction;
+ * [PdfiumJpegPageSizeMode.ORIGINAL_POINTS] additionally requires
+ * each side to fit the PDF page-points limit.
+ */
+internal fun isValidPdfiumJpegPages(
+    pages: List<PdfiumJpegPage>,
+    mode: PdfiumJpegPageSizeMode
+): Boolean {
+    if (pages.isEmpty() || pages.size > PDFIUM_JPEG_PDF_MAX_PAGES) {
+        return false
+    }
+    var totalBytes = 0L
+    for (page in pages) {
+        if (page.widthPx !in 1..PDFIUM_JPEG_PDF_MAX_DIMENSION_PX ||
+            page.heightPx !in 1..PDFIUM_JPEG_PDF_MAX_DIMENSION_PX ||
+            page.widthPx.toLong() * page.heightPx.toLong() >
+            PDFIUM_JPEG_PDF_MAX_PIXELS_PER_PAGE ||
+            page.jpeg.size !in
+            4..PDFIUM_JPEG_PDF_MAX_JPEG_BYTES_PER_PAGE ||
+            page.jpeg[0] != 0xFF.toByte() ||
+            page.jpeg[1] != 0xD8.toByte()
+        ) {
+            return false
+        }
+        if (mode == PdfiumJpegPageSizeMode.ORIGINAL_POINTS &&
+            (page.widthPx.toFloat() > PDFIUM_JPEG_PDF_MAX_PAGE_POINTS ||
+                page.heightPx.toFloat() > PDFIUM_JPEG_PDF_MAX_PAGE_POINTS)
+        ) {
+            return false
+        }
+        totalBytes += page.jpeg.size
+        if (totalBytes > PDFIUM_JPEG_PDF_MAX_TOTAL_JPEG_BYTES) return false
+    }
+    return true
+}
+
+/** Page and image placement for one JPEG page, in PDF points. */
+internal data class PdfiumJpegPageGeometry(
+    val pageWidthPoints: Float,
+    val pageHeightPoints: Float,
+    val imageXPoints: Float,
+    val imageYPoints: Float,
+    val imageWidthPoints: Float,
+    val imageHeightPoints: Float
+)
+
+/**
+ * Geometry for [page] under [mode]; assumes
+ * [isValidPdfiumJpegPages] already holds. A4 orientation follows the
+ * image (landscape image, landscape page); the image is scaled by
+ * the smaller side ratio so it fits whole and centred, preserving
+ * aspect ratio exactly (computed in Double, rounded once to Float).
+ */
+internal fun pdfiumJpegPageGeometry(
+    page: PdfiumJpegPage,
+    mode: PdfiumJpegPageSizeMode
+): PdfiumJpegPageGeometry = when (mode) {
+    PdfiumJpegPageSizeMode.ORIGINAL_POINTS -> PdfiumJpegPageGeometry(
+        pageWidthPoints = page.widthPx.toFloat(),
+        pageHeightPoints = page.heightPx.toFloat(),
+        imageXPoints = 0f,
+        imageYPoints = 0f,
+        imageWidthPoints = page.widthPx.toFloat(),
+        imageHeightPoints = page.heightPx.toFloat()
+    )
+    PdfiumJpegPageSizeMode.A4_FIT -> {
+        val landscape = page.widthPx > page.heightPx
+        val pageWidth =
+            if (landscape) PDFIUM_A4_HEIGHT_POINTS else PDFIUM_A4_WIDTH_POINTS
+        val pageHeight =
+            if (landscape) PDFIUM_A4_WIDTH_POINTS else PDFIUM_A4_HEIGHT_POINTS
+        val scale = minOf(
+            pageWidth.toDouble() / page.widthPx.toDouble(),
+            pageHeight.toDouble() / page.heightPx.toDouble()
+        )
+        val imageWidth = page.widthPx.toDouble() * scale
+        val imageHeight = page.heightPx.toDouble() * scale
+        PdfiumJpegPageGeometry(
+            pageWidthPoints = pageWidth,
+            pageHeightPoints = pageHeight,
+            imageXPoints = ((pageWidth.toDouble() - imageWidth) / 2.0)
+                .toFloat(),
+            imageYPoints = ((pageHeight.toDouble() - imageHeight) / 2.0)
+                .toFloat(),
+            imageWidthPoints = imageWidth.toFloat(),
+            imageHeightPoints = imageHeight.toFloat()
+        )
+    }
+}
+
 /** Sanity caps for page-image / text extraction; exceeding them rejects. */
 internal const val PDFIUM_PAGE_IMAGE_MAX_COUNT = 100_000
 internal const val PDFIUM_IMAGE_MAX_DIMENSION_PX = 1_000_000
@@ -610,6 +780,25 @@ internal interface PdfiumBridgePort {
     ): PdfiumBuildResult =
         throw PdfiumActorException(PdfiumError.INVALID_HANDLE)
 
+    /**
+     * Creates a NEW document with one page per JPEG in [pages] (in
+     * order), each JPEG embedded unchanged as a DCTDecode stream on
+     * a page sized/placed per [mode], and saves it to [destination].
+     * Session-less: no source document is involved. [onProgress] is
+     * called on the actor thread after each page is added with
+     * (done, total); returning false aborts before saving
+     * (destination may be partial). The actor owns and closes
+     * [destination]; do not retain/close it, and do not retain or
+     * mutate the pages' byte arrays.
+     */
+    fun createPdfFromJpegs(
+        pages: List<PdfiumJpegPage>,
+        mode: PdfiumJpegPageSizeMode,
+        destination: Closeable,
+        onProgress: (done: Int, total: Int) -> Boolean
+    ): PdfiumBuildResult =
+        throw PdfiumActorException(PdfiumError.INVALID_HANDLE)
+
     /** Same default contract as [pageSize]/[renderPage]. */
     fun pageImages(token: Long, pageIndex: Int): List<PdfiumPageImageInfo> =
         throw PdfiumActorException(PdfiumError.INVALID_HANDLE)
@@ -813,9 +1002,14 @@ internal class PdfiumActor(
         } catch (e: CancellationException) {
             if (!command.tryCancel()) {
                 // Consumer won the completion race: take ownership only to
-                // close it, so no orphan session can remain.
+                // close it, so no orphan session can remain. A failing
+                // native close must not mask the cancellation: the record
+                // stays CLOSING with its lease for a later close/shutdown
+                // retry, exactly as when the consumer itself discards a
+                // cancelled open.
                 withContext(NonCancellable) {
-                    runCatching { deferred.await() }.getOrNull()?.closeAndAwait()
+                    runCatching { deferred.await() }.getOrNull()
+                        ?.let { runCatching { it.closeAndAwait() } }
                 }
             }
             throw e
@@ -939,6 +1133,58 @@ internal class PdfiumActor(
         val snapshot = sources.map { (id, items) -> id to items.toList() }
         val deferred = CompletableDeferred<PdfiumBuildResult>()
         val command = Command.Build(snapshot, destination, onProgress, deferred)
+        if (!enqueue(command)) {
+            runCatching { destination.close() }
+            throw PdfiumActorException(PdfiumError.INVALID_HANDLE)
+        }
+        return try {
+            deferred.await()
+        } catch (e: CancellationException) {
+            command.cancelRequested.set(true)
+            throw e
+        }
+    }
+
+    /**
+     * Creates a PDF from JPEG pages through the FIFO queue, without
+     * any open session: the command takes its own library lease, so
+     * it works when no document is open and never releases the
+     * library under open sessions. Ownership of [destination]
+     * transfers on submission and it is closed in every outcome
+     * (success, failure, cancellation, shutdown, invalid input);
+     * the caller must not touch it after submitting and deletes the
+     * destination file itself on failure/cancellation, where it may
+     * be empty or partially written (exactly the [buildDocument]
+     * contract; an abort before saving leaves its previous contents
+     * untouched). The pages' JPEG bytes are copied on submission.
+     * Cancellation while queued skips native work; cancellation
+     * while running is observed between pages via the progress
+     * callback, which then aborts before saving, so a cancelled
+     * creation never produces a complete-looking file. [onProgress]
+     * runs on the actor thread after each page: keep it cheap and
+     * thread-safe (e.g. update a StateFlow); returning false (or
+     * throwing) aborts the same way.
+     */
+    suspend fun createPdfFromJpegs(
+        pages: List<PdfiumJpegPage>,
+        mode: PdfiumJpegPageSizeMode,
+        destination: Closeable,
+        onProgress: (done: Int, total: Int) -> Boolean = { _, _ -> true }
+    ): PdfiumBuildResult {
+        // Defensive copies: the caller may mutate its list/arrays
+        // while queued. A page mutated into an invalid state since
+        // construction fails the copy; the destination is still
+        // owned (and closed) here, per the contract above.
+        val snapshot = try {
+            pages.map { PdfiumJpegPage(it.jpeg.copyOf(), it.widthPx, it.heightPx) }
+        } catch (e: Throwable) {
+            runCatching { destination.close() }
+            throw e
+        }
+        val deferred = CompletableDeferred<PdfiumBuildResult>()
+        val command = Command.CreatePdfFromJpegs(
+            snapshot, mode, destination, onProgress, deferred
+        )
         if (!enqueue(command)) {
             runCatching { destination.close() }
             throw PdfiumActorException(PdfiumError.INVALID_HANDLE)
@@ -1206,6 +1452,9 @@ internal class PdfiumActor(
         is Command.SearchPage -> { processSearchPage(command); false }
         is Command.Export -> { processExport(command); false }
         is Command.Build -> { processBuild(command); false }
+        is Command.CreatePdfFromJpegs -> {
+            processCreatePdfFromJpegs(command); false
+        }
         is Command.SessionOp<*> -> { processSessionOp(command); false }
         is Command.Close -> { processClose(command); false }
         is Command.Shutdown -> processShutdown(command)
@@ -1407,9 +1656,13 @@ internal class PdfiumActor(
     private fun processExport(command: Command.Export) {
         // The actor owns the destination from submission; close it on
         // every path, after the bridge is done with its descriptor.
+        // Completion is delivered only after the destination is
+        // closed (finally below): a resumed caller must never
+        // observe its destination still open.
+        var completion: () -> Unit = { command.deferred.cancel() }
         try {
             if (command.cancelRequested.get()) {
-                command.deferred.cancel()
+                completion = { command.deferred.cancel() }
                 return
             }
             val record = sessions[command.id]
@@ -1419,9 +1672,9 @@ internal class PdfiumActor(
                 !isValidPdfiumExportAnnotations(command.annotations) ||
                 command.annotations.any { it.pageIndex >= record.pageCount }
             ) {
-                command.deferred.completeExceptionally(
+                completion = { command.deferred.completeExceptionally(
                     PdfiumActorException(PdfiumError.INVALID_HANDLE)
-                )
+                ) }
                 return
             }
             try {
@@ -1431,27 +1684,32 @@ internal class PdfiumActor(
                 require(result.annotationCount == command.annotations.size) {
                     "Invalid bridge export result"
                 }
-                if (command.cancelRequested.get()) command.deferred.cancel()
-                else command.deferred.complete(result)
+                if (command.cancelRequested.get()) completion = { command.deferred.cancel() }
+                else completion = { command.deferred.complete(result) }
             } catch (e: Throwable) {
                 if (command.cancelRequested.get()) {
-                    command.deferred.cancel()
+                    completion = { command.deferred.cancel() }
                 } else {
-                    command.deferred.completeExceptionally(
+                    completion = { command.deferred.completeExceptionally(
                         e as? PdfiumActorException
                             ?: PdfiumActorException(PdfiumError.UNKNOWN, e)
-                    )
+                    ) }
                 }
             }
         } finally {
             runCatching { command.destination.close() }
+            completion()
         }
     }
 
     private fun processBuild(command: Command.Build) {
+        // Completion is delivered only after the destination is
+        // closed (finally below): a resumed caller must never
+        // observe its destination still open.
+        var completion: () -> Unit = { command.deferred.cancel() }
         try {
             if (command.cancelRequested.get()) {
-                command.deferred.cancel()
+                completion = { command.deferred.cancel() }
                 return
             }
             val plans = command.sources.map { it.second }
@@ -1474,9 +1732,9 @@ internal class PdfiumActor(
                 }
             }
             if (!valid) {
-                command.deferred.completeExceptionally(
+                completion = { command.deferred.completeExceptionally(
                     PdfiumActorException(PdfiumError.INVALID_HANDLE)
-                )
+                ) }
                 return
             }
             val total = plans.sumOf { it.size }
@@ -1489,33 +1747,110 @@ internal class PdfiumActor(
                             .getOrDefault(false)
                 }
                 require(result.pageCount == total) { "Invalid bridge build result" }
-                if (command.cancelRequested.get()) command.deferred.cancel()
-                else command.deferred.complete(result)
+                if (command.cancelRequested.get()) completion = { command.deferred.cancel() }
+                else completion = { command.deferred.complete(result) }
             } catch (e: Throwable) {
                 if (command.cancelRequested.get() ||
                     e is CancellationException
                 ) {
                     // Bridge aborted via the progress callback: that is
                     // cancellation, never an UNKNOWN failure.
-                    command.deferred.cancel()
+                    completion = { command.deferred.cancel() }
                 } else {
-                    command.deferred.completeExceptionally(
+                    completion = { command.deferred.completeExceptionally(
                         e as? PdfiumActorException
                             ?: PdfiumActorException(PdfiumError.UNKNOWN, e)
-                    )
+                    ) }
                 }
             }
         } finally {
             runCatching { command.destination.close() }
+            completion()
+        }
+    }
+
+    private fun processCreatePdfFromJpegs(
+        command: Command.CreatePdfFromJpegs
+    ) {
+        // The actor owns the destination from submission; close it on
+        // every path, after the bridge is done with its descriptor.
+        // Completion is delivered only after the destination is
+        // closed (finally below): a resumed caller must never
+        // observe its destination still open.
+        var completion: () -> Unit = { command.deferred.cancel() }
+        try {
+            if (command.cancelRequested.get()) {
+                completion = { command.deferred.cancel() }
+                return
+            }
+            if (!isValidPdfiumJpegPages(command.pages, command.mode)) {
+                completion = { command.deferred.completeExceptionally(
+                    PdfiumActorException(PdfiumError.INVALID_HANDLE)
+                ) }
+                return
+            }
+            val total = command.pages.size
+            // Session-less library lease: acquire on first use, hold
+            // for exactly this command, then release if idle. Open
+            // sessions hold their own leases, so this never releases
+            // the library under them, and a failed release is left
+            // for the next idle point / shutdown retry instead of
+            // failing a creation whose file is already written.
+            var leaseHeld = false
+            try {
+                if (!libraryAcquired) {
+                    bridge.acquireLibrary()
+                    libraryAcquired = true
+                }
+                libraryLeases++
+                leaseHeld = true
+                val result = bridge.createPdfFromJpegs(
+                    command.pages, command.mode, command.destination
+                ) { done, _ ->
+                    !command.cancelRequested.get() &&
+                        runCatching { command.onProgress(done, total) }
+                            .getOrDefault(false)
+                }
+                require(result.pageCount == total) {
+                    "Invalid bridge JPEG-PDF result"
+                }
+                if (command.cancelRequested.get()) completion = { command.deferred.cancel() }
+                else completion = { command.deferred.complete(result) }
+            } catch (e: Throwable) {
+                if (command.cancelRequested.get() ||
+                    e is CancellationException
+                ) {
+                    // Bridge aborted via the progress callback: that
+                    // is cancellation, never an UNKNOWN failure.
+                    completion = { command.deferred.cancel() }
+                } else {
+                    completion = { command.deferred.completeExceptionally(
+                        e as? PdfiumActorException
+                            ?: PdfiumActorException(PdfiumError.UNKNOWN, e)
+                    ) }
+                }
+            } finally {
+                if (leaseHeld) {
+                    libraryLeases--
+                    releaseLibraryIfIdle()
+                }
+            }
+        } finally {
+            runCatching { command.destination.close() }
+            completion()
         }
     }
 
     private fun <T> processSessionOp(command: Command.SessionOp<T>) {
         // The actor owns the destination (saveCopy) from submission;
         // close it on every path, after the bridge is done with it.
+        // Completion is delivered only after the destination is
+        // closed (finally below): a resumed caller must never
+        // observe its destination still open.
+        var completion: () -> Unit = { command.deferred.cancel() }
         try {
             if (command.cancelRequested.get()) {
-                command.deferred.cancel()
+                completion = { command.deferred.cancel() }
                 return
             }
             val record = sessions[command.id]
@@ -1523,9 +1858,9 @@ internal class PdfiumActor(
             if (record == null || record.state != PdfiumSessionState.OPEN ||
                 token == null || token <= 0L || !command.validate(record)
             ) {
-                command.deferred.completeExceptionally(
+                completion = { command.deferred.completeExceptionally(
                     PdfiumActorException(PdfiumError.INVALID_HANDLE)
-                )
+                ) }
                 return
             }
             try {
@@ -1533,22 +1868,23 @@ internal class PdfiumActor(
                 require(command.validateResult(result)) {
                     "Invalid bridge session-op result"
                 }
-                if (command.cancelRequested.get()) command.deferred.cancel()
-                else command.deferred.complete(result)
+                if (command.cancelRequested.get()) completion = { command.deferred.cancel() }
+                else completion = { command.deferred.complete(result) }
             } catch (e: Throwable) {
                 if (command.cancelRequested.get()) {
-                    command.deferred.cancel()
+                    completion = { command.deferred.cancel() }
                 } else {
-                    command.deferred.completeExceptionally(
+                    completion = { command.deferred.completeExceptionally(
                         e as? PdfiumActorException
                             ?: PdfiumActorException(PdfiumError.UNKNOWN, e)
-                    )
+                    ) }
                 }
             }
         } finally {
             if (command.destination != null) {
                 runCatching { command.destination.close() }
             }
+            completion()
         }
     }
 
@@ -1738,6 +2074,17 @@ internal class PdfiumActor(
 
         class Build(
             val sources: List<Pair<PdfiumSessionId, List<PdfiumPagePlanItem>>>,
+            val destination: Closeable,
+            val onProgress: (done: Int, total: Int) -> Boolean,
+            val deferred: CompletableDeferred<PdfiumBuildResult>
+        ) : Command {
+            override var sequence: Long = 0
+            val cancelRequested = AtomicBoolean(false)
+        }
+
+        class CreatePdfFromJpegs(
+            val pages: List<PdfiumJpegPage>,
+            val mode: PdfiumJpegPageSizeMode,
             val destination: Closeable,
             val onProgress: (done: Int, total: Int) -> Boolean,
             val deferred: CompletableDeferred<PdfiumBuildResult>

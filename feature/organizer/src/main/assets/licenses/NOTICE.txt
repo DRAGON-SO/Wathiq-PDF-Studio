@@ -1,4 +1,4 @@
-Third-party components bundled with the OCR / translate tools
+Third-party components bundled with the OCR / translate / scanner tools
 ==============================================================
 
 Tesseract4Android 4.9.0 (OCR engine binding, includes Tesseract OCR
@@ -19,6 +19,12 @@ Font: assets/fonts/NotoNaskhArabic-Regular.ttf
   Noto Naskh Arabic Regular, from Google Fonts
   (https://fonts.google.com/noto/specimen/Noto+Naskh+Arabic)
   Licence: SIL Open Font License 1.1 — see NotoNaskhArabic-OFL.txt
+
+AndroidX CameraX 1.4.2 (camera-core, camera-camera2, camera-lifecycle,
+camera-view; document scanner preview, capture and live analysis)
+  Source: https://developer.android.com/jetpack/androidx/releases/camera
+          (Google Maven: androidx.camera:camera-*:1.4.2)
+  Licence: Apache License 2.0 — see CameraX-LICENSE.txt
 
 ML Kit Translate (com.google.mlkit:translate:17.0.3) is a Google
 library distributed under the ML Kit Terms of Service

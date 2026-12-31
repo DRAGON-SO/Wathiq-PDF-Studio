@@ -9,7 +9,9 @@
 // page-image listing / pixel and raw extraction / JPEG replacement,
 // per-character text extraction, plain copy save, real text-layer
 // insertion (CID TrueType text objects, in-memory only, rolled back
-// on any failure), and deterministic
+// on any failure), session-less creation of a new PDF from JPEG
+// pages embedded unchanged as DCTDecode streams (scanner output),
+// and deterministic
 // close. Since batch 2B every call arrives exclusively from the single
 // PdfiumActor thread; the global recursive
 // mutex below is a second line of defence that also serializes any
@@ -216,9 +218,38 @@ FPDF_EXPORT unsigned long FPDF_CALLCONV FPDFImageObj_GetImageFilter(
         unsigned long buflen);
 FPDF_EXPORT FPDF_BITMAP FPDF_CALLCONV FPDFImageObj_GetBitmap(
         FPDF_PAGEOBJECT image_object);
+// NOTE: despite the name, the pinned library's
+// FPDFImageObj_LoadJpegFileInline takes an FPDF_FILEACCESS* (like
+// FPDFImageObj_LoadJpegFile), not a data/size pair: "inline" means
+// the JPEG stream is embedded as-is (DCTDecode) instead of being
+// decoded. Verified against the pinned libpdfium.so by calling it
+// both ways on the host: the data/size form crashes inside
+// PDFium (it reads the JPEG bytes as a file-access struct), the
+// FPDF_FILEACCESS form loads and embeds the JPEG unchanged.
 FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV FPDFImageObj_LoadJpegFileInline(
         FPDF_PAGE* pages, int nCount, FPDF_PAGEOBJECT image_object,
-        const void* data, size_t size);
+        FPDF_FILEACCESS* file_access);
+
+// New-page / new-image-object entry points for creating a PDF from
+// JPEG pages (fpdf_edit.h), same provenance as above: verified
+// exported from all four pinned ABI libraries. FPDFPage_New inserts
+// a page of width x height PDF points at page_index (the returned
+// page is closed with FPDF_ClosePage, the document keeps it);
+// FPDFPageObj_NewImageObj creates an image object owned by the
+// caller until FPDFPage_InsertObject takes it (or
+// FPDFPageObj_Destroy); FPDFPageObj_SetMatrix sets the matrix that
+// maps the image unit square into page space.
+FPDF_EXPORT FPDF_PAGE FPDF_CALLCONV FPDFPage_New(
+        FPDF_DOCUMENT document, int page_index, double width,
+        double height);
+FPDF_EXPORT FPDF_PAGEOBJECT FPDF_CALLCONV FPDFPageObj_NewImageObj(
+        FPDF_DOCUMENT document);
+// NOTE: FPDFPageObj_SetMatrix takes an FS_MATRIX* in the pinned
+// library, not six doubles: verified on the host, where the
+// six-double form produced a garbage content-stream matrix and
+// the FS_MATRIX form produced exactly the requested cm operator.
+FPDF_EXPORT FPDF_BOOL FPDF_CALLCONV FPDFPageObj_SetMatrix(
+        FPDF_PAGEOBJECT page_object, const FS_MATRIX* matrix);
 
 // Text-layer entry points (fpdf_edit.h), same provenance as above:
 // verified exported from all four pinned ABI libraries.
@@ -343,6 +374,37 @@ int GetBlock(void* param, unsigned long position, unsigned char* buffer,
         done += read;
     }
     return 1;
+}
+
+// FPDF_FILEACCESS over an in-memory JPEG buffer, for
+// FPDFImageObj_LoadJpegFileInline. The buffer and this struct must
+// outlive the call; PDFium reads through m_GetBlock synchronously
+// and does not retain either afterwards.
+struct MemoryFileAccess {
+    FPDF_FILEACCESS base;
+    const uint8_t* data;
+    size_t size;
+};
+
+int MemoryGetBlock(void* param, unsigned long position,
+                   unsigned char* buffer, unsigned long size) {
+    auto* access = static_cast<MemoryFileAccess*>(param);
+    if (access == nullptr || buffer == nullptr ||
+        position > access->size || size > access->size - position) {
+        return 0;
+    }
+    std::memcpy(buffer, access->data + position,
+                static_cast<size_t>(size));
+    return 1;
+}
+
+void InitMemoryFileAccess(MemoryFileAccess& access, const uint8_t* data,
+                          size_t size) {
+    access.base.m_FileLen = static_cast<unsigned long>(size);
+    access.base.m_GetBlock = &MemoryGetBlock;
+    access.base.m_Param = &access;
+    access.data = data;
+    access.size = size;
 }
 
 jint MapPdfiumError(unsigned long error) {
@@ -2097,6 +2159,327 @@ Java_com_wathiq_pdfstudio_core_pdfium_PdfiumNativeBridge_nativeBuildDocument(
     return static_cast<jlong>(written);
 }
 
+// Creates a brand-new PDF with one page per JPEG (scanner output)
+// and saves it to destinationFd, returning bytes written (> 0), -1
+// with nativeLastError() set, or -2 when the progress callback
+// aborted between pages. Each JPEG is embedded exactly as given
+// via FPDFImageObj_LoadJpegFileInline, which stores it as a
+// DCTDecode stream without decoding or recompressing, so quality
+// is the caller's. The destination must be a writable regular
+// file; it is truncated only once the built document is ready to
+// save, so an abort/failure before saving leaves its previous
+// contents untouched (callers still delete it on failure, the
+// nativeBuildDocument contract). Session-less: no source document
+// is involved, but the library must be initialized (the actor
+// holds a lease for the call). Progress callback (nullable) runs
+// on this thread after each page; returning false aborts before
+// saving. Wire format: see nativeCreatePdfFromJpegs in Kotlin;
+// every value is re-validated here, including the declared pixel
+// dimensions against each JPEG's own header (metadata), so a
+// mismatched declaration fails instead of stretching the image.
+JNIEXPORT jlong JNICALL
+Java_com_wathiq_pdfstudio_core_pdfium_PdfiumNativeBridge_nativeCreatePdfFromJpegs(
+        JNIEnv* env, jobject, jobjectArray jpegs, jintArray wireInts,
+        jfloatArray wireFloats, jint destinationFd, jobject progress) {
+    std::lock_guard<std::recursive_mutex> lock(gMutex);
+    // Caps mirrored in Kotlin (PdfiumActor.kt); native re-validates.
+    constexpr jint kMaxPages = 1000;
+    constexpr int64_t kMaxJpegBytesPerPage = 64LL * 1024 * 1024;
+    constexpr int64_t kMaxTotalJpegBytes = 256LL * 1024 * 1024;
+    constexpr jint kMaxDimensionPx = 50000;
+    constexpr int64_t kMaxPixelsPerPage = 100000000LL;
+    constexpr double kMaxPagePoints = 14400.0;
+    if (gInitRefCount <= 0 || jpegs == nullptr || wireInts == nullptr ||
+        wireFloats == nullptr || destinationFd < 0) {
+        gLastError = kErrInvalidHandle;
+        return -1;
+    }
+    const jsize jpegCount = env->GetArrayLength(jpegs);
+    const jsize intsLength = env->GetArrayLength(wireInts);
+    const jsize floatsLength = env->GetArrayLength(wireFloats);
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        gLastError = kErrUnknown;
+        return -1;
+    }
+    if (jpegCount < 1 || jpegCount > kMaxPages ||
+        intsLength != 1 + jpegCount * 3 ||
+        floatsLength != jpegCount * 6) {
+        gLastError = kErrInvalidHandle;
+        return -1;
+    }
+    std::vector<jint> ints;
+    std::vector<jfloat> floats;
+    try {
+        ints.resize(static_cast<size_t>(intsLength));
+        floats.resize(static_cast<size_t>(floatsLength));
+    } catch (const std::bad_alloc&) {
+        gLastError = kErrUnknown;
+        return -1;
+    } catch (const std::length_error&) {
+        gLastError = kErrUnknown;
+        return -1;
+    }
+    env->GetIntArrayRegion(wireInts, 0, intsLength, ints.data());
+    env->GetFloatArrayRegion(wireFloats, 0, floatsLength, floats.data());
+    if (env->ExceptionCheck()) {
+        env->ExceptionClear();
+        gLastError = kErrUnknown;
+        return -1;
+    }
+    struct JpegPagePlan {
+        jint jpegBytes;
+        jint widthPx;
+        jint heightPx;
+        double pageWidth;
+        double pageHeight;
+        double imageX;
+        double imageY;
+        double imageWidth;
+        double imageHeight;
+    };
+    std::vector<JpegPagePlan> plans;
+    try {
+        plans.reserve(static_cast<size_t>(jpegCount));
+    } catch (const std::bad_alloc&) {
+        gLastError = kErrUnknown;
+        return -1;
+    } catch (const std::length_error&) {
+        gLastError = kErrUnknown;
+        return -1;
+    }
+    bool valid = ints[0] == jpegCount;
+    int64_t totalJpegBytes = 0;
+    for (jsize i = 0; valid && i < jpegCount; ++i) {
+        JpegPagePlan plan;
+        plan.jpegBytes = ints[1 + i * 3];
+        plan.widthPx = ints[2 + i * 3];
+        plan.heightPx = ints[3 + i * 3];
+        plan.pageWidth = floats[i * 6];
+        plan.pageHeight = floats[i * 6 + 1];
+        plan.imageX = floats[i * 6 + 2];
+        plan.imageY = floats[i * 6 + 3];
+        plan.imageWidth = floats[i * 6 + 4];
+        plan.imageHeight = floats[i * 6 + 5];
+        totalJpegBytes += plan.jpegBytes;
+        // Geometry: finite, page sides within the PDF points
+        // limit, image strictly positive and fully inside the page
+        // (1e-3 pt slack for the Float rounding of an exact fit).
+        valid = plan.jpegBytes >= 4 &&
+                plan.jpegBytes <= kMaxJpegBytesPerPage &&
+                totalJpegBytes <= kMaxTotalJpegBytes &&
+                plan.widthPx >= 1 && plan.widthPx <= kMaxDimensionPx &&
+                plan.heightPx >= 1 && plan.heightPx <= kMaxDimensionPx &&
+                static_cast<int64_t>(plan.widthPx) * plan.heightPx <=
+                        kMaxPixelsPerPage &&
+                std::isfinite(plan.pageWidth) &&
+                std::isfinite(plan.pageHeight) &&
+                std::isfinite(plan.imageX) &&
+                std::isfinite(plan.imageY) &&
+                std::isfinite(plan.imageWidth) &&
+                std::isfinite(plan.imageHeight) &&
+                plan.pageWidth >= 1.0 &&
+                plan.pageWidth <= kMaxPagePoints &&
+                plan.pageHeight >= 1.0 &&
+                plan.pageHeight <= kMaxPagePoints &&
+                plan.imageX >= 0.0 && plan.imageY >= 0.0 &&
+                plan.imageWidth > 0.0 && plan.imageHeight > 0.0 &&
+                plan.imageX + plan.imageWidth <=
+                        plan.pageWidth + 1e-3 &&
+                plan.imageY + plan.imageHeight <=
+                        plan.pageHeight + 1e-3;
+        if (valid) plans.push_back(plan);
+    }
+    if (!valid) {
+        gLastError = kErrInvalidHandle;
+        return -1;
+    }
+    struct stat destinationStat {};
+    if (fstat(destinationFd, &destinationStat) != 0 ||
+        !S_ISREG(destinationStat.st_mode)) {
+        gLastError = kErrInvalidHandle;
+        return -1;
+    }
+    // Resolve the progress callback once, exactly like
+    // nativeBuildDocument: a broken callback object means "no
+    // progress", an exception from the callback itself aborts.
+    jmethodID progressMethod = nullptr;
+    if (progress != nullptr) {
+        jclass cls = env->GetObjectClass(progress);
+        if (cls != nullptr) {
+            progressMethod =
+                    env->GetMethodID(cls, "onProgress", "(II)Z");
+            env->DeleteLocalRef(cls);
+        }
+        if (env->ExceptionCheck()) env->ExceptionClear();
+        if (progressMethod == nullptr) progress = nullptr;
+    }
+
+    ActiveOperation operation;
+    FPDF_DOCUMENT dest = FPDF_CreateNewDocument();
+    if (dest == nullptr) {
+        gLastError = kErrUnknown;
+        return -1;
+    }
+    struct DestGuard {
+        FPDF_DOCUMENT doc;
+        ~DestGuard() { if (doc != nullptr) FPDF_CloseDocument(doc); }
+    } destGuard{dest};
+
+    jint error = kErrNone;
+    bool aborted = false;
+    for (jsize i = 0; i < jpegCount; ++i) {
+        const JpegPagePlan& plan = plans[static_cast<size_t>(i)];
+        // Copy this page's JPEG out of the Java array; the array is
+        // never retained and only one copy is alive at a time.
+        auto* jpegArray = static_cast<jbyteArray>(
+                env->GetObjectArrayElement(jpegs, i));
+        if (jpegArray == nullptr || env->ExceptionCheck()) {
+            env->ExceptionClear();
+            error = kErrUnknown;
+            break;
+        }
+        const jsize jpegLength = env->GetArrayLength(jpegArray);
+        if (env->ExceptionCheck() || jpegLength != plan.jpegBytes) {
+            env->ExceptionClear();
+            env->DeleteLocalRef(jpegArray);
+            error = kErrInvalidHandle;
+            break;
+        }
+        std::vector<uint8_t> jpeg;
+        try {
+            jpeg.resize(static_cast<size_t>(jpegLength));
+        } catch (const std::bad_alloc&) {
+            env->DeleteLocalRef(jpegArray);
+            error = kErrUnknown;
+            break;
+        } catch (const std::length_error&) {
+            env->DeleteLocalRef(jpegArray);
+            error = kErrUnknown;
+            break;
+        }
+        env->GetByteArrayRegion(
+                jpegArray, 0, jpegLength,
+                reinterpret_cast<jbyte*>(jpeg.data()));
+        env->DeleteLocalRef(jpegArray);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            error = kErrUnknown;
+            break;
+        }
+        if (jpeg.size() < 2 || jpeg[0] != 0xFF || jpeg[1] != 0xD8) {
+            error = kErrFormat;
+            break;
+        }
+        PageGuard page;
+        page.page = FPDFPage_New(dest, static_cast<int>(i),
+                                 plan.pageWidth, plan.pageHeight);
+        if (page.page == nullptr) {
+            error = kErrUnknown;
+            break;
+        }
+        PageObjectGuard image;
+        image.obj = FPDFPageObj_NewImageObj(dest);
+        if (image.obj == nullptr) {
+            error = kErrUnknown;
+            break;
+        }
+        FPDF_PAGE pages[1] = {page.page};
+        MemoryFileAccess jpegAccess;
+        InitMemoryFileAccess(jpegAccess, jpeg.data(), jpeg.size());
+        if (!FPDFImageObj_LoadJpegFileInline(pages, 1, image.obj,
+                                             &jpegAccess.base)) {
+            error = kErrFormat;
+            break;
+        }
+        // The declared dimensions drive the placement geometry, so
+        // they must be the JPEG's real dimensions: a mismatch is a
+        // corrupt/misdeclared page, never a silent stretch.
+        FPDF_IMAGEOBJ_METADATA metadata{};
+        if (!FPDFImageObj_GetImageMetadata(image.obj, page.page,
+                                           &metadata) ||
+            metadata.width != static_cast<unsigned int>(plan.widthPx) ||
+            metadata.height !=
+                    static_cast<unsigned int>(plan.heightPx)) {
+            error = kErrFormat;
+            break;
+        }
+        if (!FPDFPage_InsertObject(page.page, image.obj)) {
+            error = kErrUnknown;
+            break;
+        }
+        FPDF_PAGEOBJECT insertedImage = image.obj;
+        image.obj = nullptr;  // Owned by the page now.
+        // Map the image unit square onto its page rectangle. This
+        // must run after insertion: on a not-yet-inserted image
+        // object FPDFPageObj_SetMatrix returns false in the pinned
+        // library (verified on the host). The image data's first
+        // row is the top row, which PDF image space places at the
+        // top of the rectangle, so a plain positive-height matrix
+        // displays the JPEG upright.
+        const FS_MATRIX imageMatrix{
+                static_cast<float>(plan.imageWidth), 0.0f, 0.0f,
+                static_cast<float>(plan.imageHeight),
+                static_cast<float>(plan.imageX),
+                static_cast<float>(plan.imageY)};
+        if (!FPDFPageObj_SetMatrix(insertedImage, &imageMatrix)) {
+            error = kErrUnknown;
+            break;
+        }
+        if (!FPDFPage_GenerateContent(page.page)) {
+            error = kErrUnknown;
+            break;
+        }
+        FPDF_ClosePage(page.page);
+        page.page = nullptr;
+        if (progress != nullptr) {
+            const jboolean cont = env->CallBooleanMethod(
+                    progress, progressMethod, static_cast<jint>(i + 1),
+                    static_cast<jint>(jpegCount));
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                aborted = true;
+                break;
+            }
+            if (cont == JNI_FALSE) {
+                aborted = true;
+                break;
+            }
+        }
+    }
+    if (aborted) {
+        gLastError = kErrNone;
+        return -2;
+    }
+    if (error == kErrNone && FPDF_GetPageCount(dest) != jpegCount) {
+        error = kErrUnknown;
+    }
+    int64_t written = 0;
+    if (error == kErrNone) {
+        if (ftruncate(destinationFd, 0) != 0 ||
+            lseek(destinationFd, 0, SEEK_SET) < 0) {
+            error = kErrIo;
+        } else {
+            ExportWriter writer;
+            writer.base.version = 1;
+            writer.base.WriteBlock = &ExportWriteBlock;
+            writer.fd = destinationFd;
+            const FPDF_BOOL saved = FPDF_SaveAsCopy(
+                    dest, &writer.base, kSaveNoIncremental);
+            written = writer.written;
+            if (!saved || writer.failed || written <= 0) {
+                error = writer.failed ? kErrIo : kErrUnknown;
+            }
+        }
+    }
+    if (error != kErrNone) {
+        gLastError = error;
+        return -1;
+    }
+    gLastError = kErrNone;
+    return static_cast<jlong>(written);
+}
+
 // Lists the image objects on one page, or nullptr with
 // nativeLastError() set. A page with no images is NOT an error: it
 // returns the one-element array [0]. Non-image objects are skipped.
@@ -2414,8 +2797,10 @@ Java_com_wathiq_pdfstudio_core_pdfium_PdfiumNativeBridge_nativeReplaceImageJpeg(
     FPDF_PAGEOBJECT object = LookupImageObject(page.page, objectIndex);
     if (object == nullptr) return 0;
     FPDF_PAGE pages[1] = {page.page};
-    if (!FPDFImageObj_LoadJpegFileInline(pages, 1, object, jpeg.data(),
-                                         jpeg.size())) {
+    MemoryFileAccess jpegAccess;
+    InitMemoryFileAccess(jpegAccess, jpeg.data(), jpeg.size());
+    if (!FPDFImageObj_LoadJpegFileInline(pages, 1, object,
+                                         &jpegAccess.base)) {
         gLastError = kErrUnknown;
         return 0;
     }

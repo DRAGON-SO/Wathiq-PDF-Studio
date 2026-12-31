@@ -304,6 +304,48 @@ class PdfiumDocumentSession private constructor(
                 PdfiumOpenResult.Failure(e.error, e.cause?.javaClass?.simpleName)
             }
         }
+
+        /**
+         * Creates a NEW PDF from JPEG [pages] (scanner output), one
+         * page per image in order, through the actor FIFO queue.
+         * Session-less: no document needs to be open, and no session
+         * is created. Each JPEG is embedded exactly as given as a
+         * DCTDecode stream — never decoded, re-encoded or
+         * recompressed — so quality is the caller's; page size and
+         * placement follow [pageSizeMode] (A4 fit by default, or
+         * original points). Declared pixel dimensions are verified
+         * against each JPEG header; a mismatch, a corrupt JPEG or
+         * exceeding the caps (1,000 pages, 64 MiB per JPEG, 256 MiB
+         * total, 50,000 px per side, 100 Mpx per page; original
+         * points also at most 14,400 pt per side) rejects the call.
+         *
+         * Ownership of [destination] transfers in all outcomes: it
+         * is closed before this returns or throws, and its previous
+         * contents are replaced (truncated) only once the document
+         * is ready to save. It must be a writable regular file
+         * (e.g. from `ContentResolver.openFileDescriptor(uri, "wt")`
+         * on a newly created document). On failure/cancellation it
+         * may be empty or partially written and the caller should
+         * delete it — the same contract as
+         * [PdfiumPageOperations.buildDocument]. [onProgress] runs
+         * on the actor thread after each page with (done, total) —
+         * keep it cheap and thread-safe; returning false aborts.
+         * Cancelling the calling coroutine aborts at the next page
+         * boundary before saving. The pages' JPEG bytes are copied
+         * on submission.
+         */
+        suspend fun createPdfFromJpegs(
+            pages: List<PdfiumJpegPage>,
+            destination: ParcelFileDescriptor,
+            pageSizeMode: PdfiumJpegPageSizeMode =
+                PdfiumJpegPageSizeMode.A4_FIT,
+            onProgress: (done: Int, total: Int) -> Boolean = { _, _ -> true }
+        ): PdfiumBuildResult = PdfiumRuntime.actor.createPdfFromJpegs(
+            pages,
+            pageSizeMode,
+            DescriptorResource(destination),
+            onProgress
+        )
     }
 
     private class DescriptorResource(

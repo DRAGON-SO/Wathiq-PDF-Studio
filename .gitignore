@@ -1,15 +1,16 @@
 # ==============================================================================
 # WATHIQ PDF STUDIO - Android & Kotlin .gitignore
+#
+# Rule: patterns here must be specific. Broad globs such as *token*, *secret*
+# or *.pdf silently hide legitimate source files (a TokenStore.kt, a
+# SecretKeySpec helper, a PDF test fixture), so they are deliberately NOT
+# used. Name the actual secret/artifact files instead.
 # ==============================================================================
 
 # Built application files
 *.apk
 *.aab
 *.ap_
-*.aab
-*.dex
-
-# Files for the ART/Dalvik VM
 *.dex
 
 # Java class files
@@ -20,13 +21,11 @@ bin/
 gen/
 out/
 release/
-build/
 **/build/
 
 # Gradle files
 .gradle/
 .gradle-cache/
-build/
 !gradle/wrapper/gradle-wrapper.jar
 
 # Local configuration file (sdk path, etc)
@@ -43,26 +42,48 @@ captures/
 .cxx/
 **/src/main/jniLibs/obj/
 
-# Keystore & signing files (NEVER commit signing keys)
+# Kotlin daemon / incremental compile state
+.kotlin/
+
+# ------------------------------------------------------------------------------
+# Signing material (NEVER commit signing keys or their passwords).
+# The release key lives OUTSIDE the repository (see docs/UPDATE_RELEASE.md);
+# these rules only guard against an accidental copy into the checkout.
+# /signing/ is anchored to the repo root so a future source package named
+# "signing" is not silently hidden.
+# ------------------------------------------------------------------------------
+/signing/
+signing.properties
+keystore.properties
 *.jks
 *.keystore
 *.p12
 *.pfx
 *.pem
 *.key
-signing.properties
-keystore.properties
 
-# Secrets, API keys, tokens, and environment files
+# ------------------------------------------------------------------------------
+# Secrets and credentials: explicit file names only (no *token*/*secret* globs).
+# ------------------------------------------------------------------------------
 .env
 .env.*
 secrets.properties
+secret.properties
 apikeys.properties
-google-services.json
-**/google-services.json
-*token*
-*secret*
+token.properties
+tokens.properties
+credentials.json
+service-account*.json
 *.credentials
+google-services.json
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+
+# Generated release artifact: uploaded to GitHub Releases next to the APK,
+# regenerated per release by tools/make-update-json.sh. Never a source file.
+wathiq-update.json
 
 # Logs & crash reports
 *.log
@@ -77,12 +98,10 @@ hs_err_pid*.log
 ehthumbs.db
 Thumbs.db
 
-# User documents, test PDFs, and personal files (NEVER commit user data)
-*.pdf
-*.docx
-*.xlsx
-!docs/**
-!sample-assets/README.md
+# User documents and personal files (NEVER commit user data).
+# NOTE: *.pdf / *.docx / *.xlsx are deliberately NOT ignored: test fixtures
+# and sample documents are legitimate tracked files. Keep user documents in
+# these directories instead, or outside the checkout.
 user_data/
 temp_pdfs/
 test_documents/
@@ -92,6 +111,3 @@ test_documents/
 # Bundled OCR language data required to build/run Wathiq 1.0 offline
 !feature/organizer/src/main/assets/tessdata/ara.traineddata
 !feature/organizer/src/main/assets/tessdata/eng.traineddata
-
-# Kotlin daemon / incremental compile state
-.kotlin/

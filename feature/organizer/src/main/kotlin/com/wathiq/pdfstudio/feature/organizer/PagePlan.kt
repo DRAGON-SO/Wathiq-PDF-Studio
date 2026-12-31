@@ -1,5 +1,6 @@
 package com.wathiq.pdfstudio.feature.organizer
 
+import com.wathiq.pdfstudio.core.pdfium.PdfiumError
 import com.wathiq.pdfstudio.core.pdfium.PdfiumPagePlanItem
 
 /**
@@ -87,6 +88,90 @@ fun parsePageRange(text: String, pageCount: Int): IntRange? {
     if (first < 1 || last > pageCount) return null
     return (first - 1)..(last - 1)
 }
+
+/**
+ * User-facing explanation of a classified PDFium failure, in the UI
+ * language. Raw enum names and exception class names never reach the
+ * user; every [PdfiumError] value maps to a clear cause plus what to
+ * do next where that helps.
+ */
+fun organizerPdfErrorMessage(error: PdfiumError, isArabic: Boolean): String =
+    when (error) {
+        PdfiumError.FILE_UNAVAILABLE -> if (isArabic) {
+            "الملف غير متاح؛ ربما حُذف أو فقد التطبيق إذن الوصول إليه"
+        } else {
+            "File unavailable; it may have been deleted or access was revoked"
+        }
+        PdfiumError.INVALID_OR_CORRUPTED -> if (isArabic) {
+            "الملف تالف أو ليس ملف PDF صالحاً"
+        } else {
+            "The file is corrupted or not a valid PDF"
+        }
+        PdfiumError.PASSWORD_REQUIRED_OR_INVALID -> if (isArabic) {
+            "المستند محمي بكلمة مرور أو كلمة المرور غير صحيحة"
+        } else {
+            "The document is password-protected or the password is wrong"
+        }
+        PdfiumError.UNSUPPORTED_SECURITY -> if (isArabic) {
+            "حماية هذا المستند غير مدعومة"
+        } else {
+            "This document's security is not supported"
+        }
+        PdfiumError.INVALID_HANDLE -> if (isArabic) {
+            "تعذرت العملية لأن أحد الملفات أُغلق أو تغيّر؛ أعد إضافة الملفات وحاول مجدداً"
+        } else {
+            "A file was closed or changed; re-add the files and try again"
+        }
+        PdfiumError.FILE_TOO_LARGE_FOR_ABI -> if (isArabic) {
+            "الملف أكبر مما يستطيع هذا الجهاز معالجته"
+        } else {
+            "The file is larger than this device can process"
+        }
+        PdfiumError.IO_READ_FAILED -> if (isArabic) {
+            "تعذرت قراءة الملف؛ تحقق من التخزين وحاول مجدداً"
+        } else {
+            "Could not read the file; check storage and try again"
+        }
+        PdfiumError.NON_SEEKABLE_PROVIDER -> if (isArabic) {
+            "مصدر الملف لا يدعم القراءة المباشرة؛ انسخ الملف إلى الجهاز أولاً"
+        } else {
+            "The file's source cannot be read directly; copy it to the device first"
+        }
+        PdfiumError.EMPTY_FILE -> if (isArabic) {
+            "الملف فارغ ولا يحتوي أي صفحة"
+        } else {
+            "The file is empty and contains no pages"
+        }
+        PdfiumError.UNKNOWN -> if (isArabic) {
+            "حدث خطأ غير متوقع؛ حاول مجدداً"
+        } else {
+            "An unexpected error occurred; please try again"
+        }
+    }
+
+/**
+ * Label of the primary build action: with more than one source file
+ * it is explicitly a merge, so the merge entry point is unambiguous
+ * once files are added.
+ */
+fun buildAllLabel(sourceCount: Int, isArabic: Boolean): String =
+    if (sourceCount > 1) {
+        if (isArabic) "دمج الكل وإنشاء الملف" else "Merge all & create"
+    } else {
+        if (isArabic) "إنشاء الملف الناتج" else "Create output"
+    }
+
+/**
+ * Label of the selected-pages action: pages picked from several
+ * files are merged into one output; from a single file they are
+ * extracted.
+ */
+fun selectedPagesLabel(selectedSourceCount: Int, isArabic: Boolean): String =
+    if (selectedSourceCount > 1) {
+        if (isArabic) "دمج الصفحات المحددة" else "Merge selected pages"
+    } else {
+        if (isArabic) "استخراج المحدد" else "Extract selected"
+    }
 
 /** Suggested output file name; Arabic names are kept, unsafe chars cut. */
 fun suggestedOutputName(baseName: String?, suffix: String): String {

@@ -5,10 +5,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
@@ -18,18 +21,19 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.CallMerge
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.automirrored.filled.Sort
-import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Compress
 import androidx.compose.material.icons.filled.CreateNewFolder
 import androidx.compose.material.icons.filled.DeleteOutline
-import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.DocumentScanner
 import androidx.compose.material.icons.filled.DriveFileRenameOutline
 import androidx.compose.material.icons.filled.ErrorOutline
@@ -45,6 +49,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.SearchOff
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Translate
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.AlertDialog
@@ -82,7 +87,9 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -95,13 +102,19 @@ import com.wathiq.pdfstudio.core.common.model.AuthorizedFolder
 import com.wathiq.pdfstudio.core.common.model.DocumentSourceType
 import com.wathiq.pdfstudio.core.common.model.DocumentUri
 import com.wathiq.pdfstudio.core.common.model.ManagedDocument
+import com.wathiq.pdfstudio.core.designsystem.theme.WathiqPalette
 
-// Wathiq home identity: deep navy, white and turquoise accents. Surfaces and
-// text outside the hero still come from MaterialTheme so dark mode stays legible.
-private val WathiqNavy = Color(0xFF0A2540)
-private val WathiqNavyDeep = Color(0xFF061A30)
-private val WathiqTurquoise = Color(0xFF0FA3A3)
-private val WathiqTurquoiseDark = Color(0xFF0B7C82)
+// Wathiq home identity: deep navy, white and turquoise accents, taken
+// from the design-system palette so Home cannot drift from the shell,
+// top bars and theme. Surfaces and text outside the hero still come
+// from MaterialTheme so dark mode stays legible.
+private val WathiqNavy = WathiqPalette.Navy800
+private val WathiqNavyDeep = WathiqPalette.Navy900
+private val WathiqTurquoise = WathiqPalette.Turquoise500
+// Dark enough for white text/icons on it (5.24:1) and for foreground
+// use on white (5.24:1); the bright Turquoise500 is decorative only
+// (2.93:1 on white, so never text or a meaningful icon in light theme).
+private val WathiqTurquoiseDark = WathiqPalette.Turquoise700
 
 // Navy/turquoise-dark are identity colours on the (always dark) hero, but as
 // foreground on a themed surface they need lighter variants in dark mode.
@@ -113,6 +126,28 @@ private fun navyOnSurface(): Color =
 @Composable
 private fun turquoiseOnSurface(): Color =
     if (MaterialTheme.colorScheme.background.luminance() < 0.5f) Color(0xFF4FD1C5) else WathiqTurquoiseDark
+
+/** One main-tool card on Home; see the uniform grid in [WorkspaceQuickActions]. */
+private data class HomeToolSpec(
+    val icon: ImageVector,
+    val title: String,
+    val subtitle: String,
+    val onClick: () -> Unit
+)
+
+/**
+ * Grid columns for the main tools, from available width and font scale:
+ * three on wide screens, two on phones, one only when very narrow or
+ * when large fonts would crush two columns into ellipses.
+ */
+internal fun homeToolColumns(widthDp: Float, fontScale: Float): Int = when {
+    fontScale >= 1.3f && widthDp >= 720f -> 3
+    fontScale >= 1.3f && widthDp >= 440f -> 2
+    fontScale >= 1.3f -> 1
+    widthDp >= 560f -> 3
+    widthDp >= 320f -> 2
+    else -> 1
+}
 
 @Composable
 internal fun WorkspaceQuickActions(
@@ -126,6 +161,7 @@ internal fun WorkspaceQuickActions(
     onOpenCompress: () -> Unit,
     onOpenConvert: () -> Unit,
     onOpenOcr: () -> Unit,
+    onOpenScanner: () -> Unit,
     onOpenTranslate: () -> Unit,
     onImportPdf: () -> Unit,
     onAddFolder: () -> Unit
@@ -150,68 +186,109 @@ internal fun WorkspaceQuickActions(
                     "Everything you need for your PDFs"
                 }
             )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                CompactToolCard(
-                    icon = Icons.Default.Description,
+            // One spec list for every tool: same filled Material icon
+            // style, same badge, same layout, so no card looks like it
+            // came from a different app. Directional glyphs (reader,
+            // merge) are AutoMirrored and flip correctly in RTL; the
+            // reader glyph matches the bottom-bar/rail destination.
+            val tools = listOf(
+                HomeToolSpec(
+                    icon = Icons.AutoMirrored.Filled.MenuBook,
                     title = if (isArabic) "قارئ PDF" else "PDF Reader",
                     subtitle = if (isArabic) "اقرأ وتصفّح" else "Read & browse",
-                    accent = WathiqTurquoise,
-                    onClick = onOpenReader,
-                    modifier = Modifier.weight(1f)
-                )
-                CompactToolCard(
-                    icon = Icons.Default.Build,
-                    title = if (isArabic) "أدوات PDF" else "PDF Tools",
-                    subtitle = if (isArabic) "دمج وترتيب الصفحات" else "Merge & organize",
-                    accent = WathiqNavy,
-                    onClick = onOpenOrganizer,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                CompactToolCard(
+                    onClick = onOpenReader
+                ),
+                HomeToolSpec(
+                    icon = Icons.Default.DocumentScanner,
+                    title = if (isArabic) "ماسح مستندات" else "Document Scanner",
+                    subtitle = if (isArabic) {
+                        "امسح بالكاميرا"
+                    } else {
+                        "Scan with camera"
+                    },
+                    onClick = onOpenScanner
+                ),
+                HomeToolSpec(
+                    icon = Icons.AutoMirrored.Filled.CallMerge,
+                    // Named for what it opens (the organizer merges,
+                    // splits and reorders pages) instead of the vague
+                    // "PDF Tools", so merge is findable at a glance.
+                    title = if (isArabic) "دمج وإدارة PDF" else "Merge & Manage PDF",
+                    subtitle = if (isArabic) {
+                        "دمج وتقسيم وترتيب"
+                    } else {
+                        "Merge, split & reorder"
+                    },
+                    onClick = onOpenOrganizer
+                ),
+                HomeToolSpec(
                     icon = Icons.Default.Compress,
                     title = if (isArabic) "ضغط PDF" else "Compress PDF",
                     subtitle = if (isArabic) "تقليل حجم الملف" else "Reduce file size",
-                    accent = WathiqTurquoiseDark,
-                    onClick = onOpenCompress,
-                    modifier = Modifier.weight(1f)
-                )
-                CompactToolCard(
+                    onClick = onOpenCompress
+                ),
+                HomeToolSpec(
                     icon = Icons.Default.SwapHoriz,
                     title = if (isArabic) "تحويل PDF" else "Convert PDF",
                     subtitle = if (isArabic) "تحويل الصيغ" else "Convert formats",
-                    accent = WathiqNavy,
-                    onClick = onOpenConvert,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                CompactToolCard(
-                    icon = Icons.Default.DocumentScanner,
+                    onClick = onOpenConvert
+                ),
+                HomeToolSpec(
+                    icon = Icons.Default.TextFields,
                     title = if (isArabic) "مسح ضوئي OCR" else "OCR Scan",
                     subtitle = if (isArabic) "استخراج النص" else "Extract text",
-                    accent = WathiqNavy,
-                    onClick = onOpenOcr,
-                    modifier = Modifier.weight(1f)
-                )
-                CompactToolCard(
+                    onClick = onOpenOcr
+                ),
+                HomeToolSpec(
                     icon = Icons.Default.Translate,
                     title = if (isArabic) "ترجمة PDF" else "Translate PDF",
-                    subtitle = if (isArabic) "ترجمة المستند" else "Translate documents",
-                    accent = WathiqTurquoise,
-                    onClick = onOpenTranslate,
-                    modifier = Modifier.weight(1f)
+                    subtitle = if (isArabic) "عربي ↔ إنجليزي" else "Arabic ↔ English",
+                    onClick = onOpenTranslate
                 )
+            )
+            // Columns follow the available width (and the user's font
+            // scale), not the device class: three across on wide
+            // screens, two on phones, one on very narrow screens or
+            // with large fonts so titles never crush into ellipses.
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val fontScale = LocalDensity.current.fontScale
+                val columns = homeToolColumns(maxWidth.value, fontScale)
+                // One height for every card, growing with font scale so
+                // Arabic/Latin text is not clipped at large fonts.
+                val cardHeight = if (columns == 1) {
+                    maxOf(96.dp, (72.dp * fontScale) + 24.dp)
+                } else {
+                    maxOf(112.dp, (88.dp * fontScale) + 24.dp)
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    // Reader is the primary full-width card; the other
+                    // six tools then form complete uniform rows on
+                    // phones (2 columns) and wide screens (3), with no
+                    // lone Translate card or blank grid cell.
+                    CompactToolCard(
+                        tool = tools.first(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(cardHeight)
+                    )
+                    tools.drop(1).chunked(columns).forEach { rowTools ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(cardHeight),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            rowTools.forEach { tool ->
+                                CompactToolCard(
+                                    tool = tool,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight()
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -233,7 +310,9 @@ private fun HomeHero(
             .clip(RoundedCornerShape(24.dp))
             .background(
                 Brush.linearGradient(
-                    colors = listOf(WathiqNavyDeep, WathiqNavy, WathiqTurquoiseDark)
+                    // Teal700 (not bright turquoise) at the end keeps the white
+                    // subtitle/stats at WCAG AA over every gradient stop.
+                    colors = listOf(WathiqNavyDeep, WathiqNavy, WathiqPalette.Teal700)
                 )
             )
     ) {
@@ -295,7 +374,7 @@ private fun HomeHero(
                             "Your documents and PDF tools in one place"
                         },
                         style = MaterialTheme.typography.bodySmall,
-                        color = Color.White.copy(alpha = 0.82f),
+                        color = Color.White.copy(alpha = 0.92f),
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -323,64 +402,96 @@ private fun HomeHero(
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Button(
-                    onClick = onImportPdf,
-                    enabled = !isBusy,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = Color.White,
-                        contentColor = WathiqNavy,
-                        disabledContainerColor = Color.White.copy(alpha = 0.55f),
-                        disabledContentColor = WathiqNavy.copy(alpha = 0.6f)
-                    )
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.UploadFile,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (isArabic) "استيراد PDF" else "Import PDF",
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                OutlinedButton(
-                    onClick = onAddFolder,
-                    enabled = !isBusy,
-                    modifier = Modifier
-                        .weight(1f)
-                        .heightIn(min = 48.dp),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.outlinedButtonColors(
-                        contentColor = Color.White,
-                        disabledContentColor = Color.White.copy(alpha = 0.55f)
-                    ),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.65f))
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.CreateNewFolder,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (isArabic) "إضافة مجلد" else "Add Folder",
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
+            // Side by side normally; stacked full-width on very narrow
+            // screens or with large fonts so neither label ellipsises.
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val stacked = maxWidth < 320.dp ||
+                    LocalDensity.current.fontScale >= 1.3f
+                HeroActions(
+                    isArabic = isArabic,
+                    isBusy = isBusy,
+                    stacked = stacked,
+                    onImportPdf = onImportPdf,
+                    onAddFolder = onAddFolder
+                )
             }
+        }
+    }
+}
+
+@Composable
+private fun HeroActions(
+    isArabic: Boolean,
+    isBusy: Boolean,
+    stacked: Boolean,
+    onImportPdf: () -> Unit,
+    onAddFolder: () -> Unit
+) {
+    val importButton: @Composable (Modifier) -> Unit = { modifier ->
+        Button(
+            onClick = onImportPdf,
+            enabled = !isBusy,
+            modifier = modifier.heightIn(min = 48.dp),
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = Color.White,
+                contentColor = WathiqNavy,
+                disabledContainerColor = Color.White.copy(alpha = 0.55f),
+                disabledContentColor = WathiqNavy.copy(alpha = 0.6f)
+            )
+        ) {
+            Icon(
+                imageVector = Icons.Default.UploadFile,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = if (isArabic) "استيراد PDF" else "Import PDF",
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+    val addFolderButton: @Composable (Modifier) -> Unit = { modifier ->
+        OutlinedButton(
+            onClick = onAddFolder,
+            enabled = !isBusy,
+            modifier = modifier.heightIn(min = 48.dp),
+            shape = RoundedCornerShape(14.dp),
+            colors = ButtonDefaults.outlinedButtonColors(
+                contentColor = Color.White,
+                disabledContentColor = Color.White.copy(alpha = 0.55f)
+            ),
+            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.65f))
+        ) {
+            Icon(
+                imageVector = Icons.Default.CreateNewFolder,
+                contentDescription = null,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = if (isArabic) "إضافة مجلد" else "Add Folder",
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+    if (stacked) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            importButton(Modifier.fillMaxWidth())
+            addFolderButton(Modifier.fillMaxWidth())
+        }
+    } else {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            importButton(Modifier.weight(1f))
+            addFolderButton(Modifier.weight(1f))
         }
     }
 }
@@ -390,7 +501,7 @@ private fun HeroStat(value: Int, label: String, modifier: Modifier = Modifier) {
     Column(
         modifier = modifier
             .clip(RoundedCornerShape(14.dp))
-            .background(Color.White.copy(alpha = 0.12f))
+            .background(Color.White.copy(alpha = 0.10f))
             .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(14.dp))
             .padding(horizontal = 10.dp, vertical = 8.dp)
             .semantics(mergeDescendants = true) {
@@ -407,7 +518,7 @@ private fun HeroStat(value: Int, label: String, modifier: Modifier = Modifier) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = Color.White.copy(alpha = 0.8f),
+            color = Color.White.copy(alpha = 0.92f),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
@@ -456,24 +567,20 @@ private fun SectionHeader(
 
 @Composable
 private fun CompactToolCard(
-    icon: ImageVector,
-    title: String,
-    subtitle: String,
-    accent: Color,
-    onClick: () -> Unit,
+    tool: HomeToolSpec,
     modifier: Modifier = Modifier
 ) {
-    val effectiveAccent = when (accent) {
-        WathiqNavy -> navyOnSurface()
-        // The bright turquoise is a decorative/hero colour; as a foreground
-        // icon on a themed surface it fails contrast in light theme and
-        // needs the lighter variant in dark theme.
-        WathiqTurquoise, WathiqTurquoiseDark -> turquoiseOnSurface()
-        else -> accent
-    }
+    // Every tool shares one accent (turquoise, theme-adjusted for
+    // contrast) and one badge shape/size; navy is reserved for the
+    // hero and primary actions. The card is one merged accessibility
+    // node ("title, subtitle", button role from the clickable card).
+    val accent = turquoiseOnSurface()
     OutlinedCard(
-        onClick = onClick,
-        modifier = modifier.heightIn(min = 64.dp),
+        onClick = tool.onClick,
+        modifier = modifier
+            .semantics(mergeDescendants = true) {
+                contentDescription = "${tool.title}، ${tool.subtitle}"
+            },
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.outlinedCardColors(
             containerColor = MaterialTheme.colorScheme.surface
@@ -482,38 +589,42 @@ private fun CompactToolCard(
     ) {
         Row(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 11.dp),
+                .fillMaxSize()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(38.dp)
-                    .clip(RoundedCornerShape(11.dp))
-                    .background(effectiveAccent.copy(alpha = 0.13f)),
+                    .size(42.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(accent.copy(alpha = 0.13f)),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
-                    imageVector = icon,
+                    imageVector = tool.icon,
                     contentDescription = null,
-                    tint = effectiveAccent,
-                    modifier = Modifier.size(20.dp)
+                    tint = accent,
+                    modifier = Modifier.size(22.dp)
                 )
             }
             Column(modifier = Modifier.weight(1f)) {
+                // Reserved line counts keep every title/subtitle pair
+                // on the same baseline grid, whether it wraps or not.
                 Text(
-                    text = title,
+                    text = tool.title,
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
+                    minLines = 2,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = subtitle,
+                    text = tool.subtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
+                    minLines = 2,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }
@@ -567,7 +678,7 @@ internal fun RecentDocumentsSection(
                             Icon(
                                 imageVector = Icons.Default.History,
                                 contentDescription = null,
-                                tint = WathiqTurquoise,
+                                tint = turquoiseOnSurface(),
                                 modifier = Modifier.size(17.dp)
                             )
                         }
@@ -644,13 +755,17 @@ private fun DocumentThumbnail(
                     .fillMaxWidth()
                     .height(height * 0.3f)
                     .background(
-                        if (document.isAvailable) WathiqTurquoise else MaterialTheme.colorScheme.error
+                        if (document.isAvailable) WathiqTurquoiseDark else MaterialTheme.colorScheme.error
                     ),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = "PDF",
-                    color = Color.White,
+                    color = if (document.isAvailable) {
+                        Color.White
+                    } else {
+                        MaterialTheme.colorScheme.onError
+                    },
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1
@@ -759,6 +874,7 @@ internal fun FilterAndSortBar(
                 FilterChip(
                     selected = uiState.selectedFilter == filter,
                     onClick = { onSelectFilter(filter) },
+                    modifier = Modifier.heightIn(min = 48.dp),
                     shape = RoundedCornerShape(12.dp),
                     colors = FilterChipDefaults.filterChipColors(
                         selectedContainerColor = MaterialTheme.colorScheme.primary,
@@ -814,7 +930,7 @@ internal fun FilterAndSortBar(
                 ) {
                     Row(
                         modifier = Modifier
-                            .heightIn(min = 40.dp)
+                            .heightIn(min = 48.dp)
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -879,7 +995,10 @@ internal fun AuthorizedFoldersSection(
             },
             trailing = if (selectedFolderUri != null) {
                 {
-                    TextButton(onClick = { onToggleFolderFilter(selectedFolderUri) }) {
+                    TextButton(
+                        onClick = { onToggleFolderFilter(selectedFolderUri) },
+                        modifier = Modifier.heightIn(min = 48.dp)
+                    ) {
                         Text(if (isArabic) "عرض الكل" else "Show all")
                     }
                 }
@@ -906,7 +1025,7 @@ internal fun AuthorizedFoldersSection(
                     border = BorderStroke(
                         width = if (isSelected) 1.5.dp else 1.dp,
                         color = if (isSelected) {
-                            WathiqTurquoise
+                            turquoiseOnSurface()
                         } else {
                             MaterialTheme.colorScheme.outlineVariant
                         }
@@ -1060,7 +1179,7 @@ internal fun DocumentCard(
 
             IconButton(
                 onClick = onToggleFavorite,
-                modifier = Modifier.size(44.dp)
+                modifier = Modifier.size(48.dp)
             ) {
                 Icon(
                     imageVector = if (document.isFavorite) {
@@ -1085,7 +1204,7 @@ internal fun DocumentCard(
             Box {
                 IconButton(
                     onClick = { menuExpanded = true },
-                    modifier = Modifier.size(44.dp)
+                    modifier = Modifier.size(48.dp)
                 ) {
                     Icon(
                         imageVector = Icons.Default.MoreVert,
@@ -1276,7 +1395,7 @@ internal fun HomeLoadingState(isArabic: Boolean) {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            CircularProgressIndicator(color = WathiqTurquoise)
+            CircularProgressIndicator(color = turquoiseOnSurface())
             Text(
                 text = if (isArabic) "جارٍ تحميل مكتبتك..." else "Loading your library...",
                 style = MaterialTheme.typography.titleSmall,
@@ -1380,6 +1499,7 @@ internal fun EmptyLibraryState(
             ) {
                 Button(
                     onClick = onImportPdf,
+                    modifier = Modifier.heightIn(min = 48.dp),
                     shape = RoundedCornerShape(13.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = MaterialTheme.colorScheme.primary,
@@ -1396,9 +1516,10 @@ internal fun EmptyLibraryState(
                 }
                 OutlinedButton(
                     onClick = onAddFolder,
+                    modifier = Modifier.heightIn(min = 48.dp),
                     shape = RoundedCornerShape(13.dp),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = turquoiseOnSurface()),
-                    border = BorderStroke(1.dp, WathiqTurquoise)
+                    border = BorderStroke(1.dp, turquoiseOnSurface())
                 ) {
                     Text(if (isArabic) "إضافة مجلد" else "Add Folder")
                 }
@@ -1459,9 +1580,10 @@ internal fun EmptyFilterResultsState(
             if (hasActiveFilters) {
                 OutlinedButton(
                     onClick = onClearFilters,
+                    modifier = Modifier.heightIn(min = 48.dp),
                     shape = RoundedCornerShape(13.dp),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = turquoiseOnSurface()),
-                    border = BorderStroke(1.dp, WathiqTurquoise)
+                    border = BorderStroke(1.dp, turquoiseOnSurface())
                 ) {
                     Text(if (isArabic) "مسح عوامل التصفية" else "Clear filters")
                 }
@@ -1506,7 +1628,7 @@ internal fun RenameDocumentDialog(
                     isError = error != null,
                     shape = RoundedCornerShape(13.dp),
                     colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = WathiqTurquoise,
+                        focusedBorderColor = turquoiseOnSurface(),
                         focusedLabelColor = turquoiseOnSurface()
                     ),
                     modifier = Modifier.fillMaxWidth()
@@ -1523,6 +1645,7 @@ internal fun RenameDocumentDialog(
         confirmButton = {
             Button(
                 onClick = { onConfirm(text) },
+                modifier = Modifier.heightIn(min = 48.dp),
                 enabled = !isBusy,
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
@@ -1534,7 +1657,11 @@ internal fun RenameDocumentDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss, enabled = !isBusy) {
+            TextButton(
+                onClick = onDismiss,
+                enabled = !isBusy,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
                 Text(if (isArabic) "إلغاء" else "Cancel")
             }
         }
@@ -1571,6 +1698,7 @@ internal fun RemoveDocumentDialog(
         confirmButton = {
             Button(
                 onClick = onConfirm,
+                modifier = Modifier.heightIn(min = 48.dp),
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.error,
@@ -1581,7 +1709,10 @@ internal fun RemoveDocumentDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
                 Text(if (isArabic) "إلغاء" else "Cancel")
             }
         }
@@ -1619,11 +1750,19 @@ internal fun RemoveFolderDialog(
                 )
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 48.dp)
+                        .toggleable(
+                            value = removeLinked,
+                            role = Role.Checkbox,
+                            onValueChange = { removeLinked = it }
+                        )
                 ) {
                     Checkbox(
                         checked = removeLinked,
-                        onCheckedChange = { removeLinked = it }
+                        onCheckedChange = null
                     )
                     Text(
                         text = if (isArabic) {
@@ -1639,6 +1778,7 @@ internal fun RemoveFolderDialog(
         confirmButton = {
             Button(
                 onClick = { onConfirm(removeLinked) },
+                modifier = Modifier.heightIn(min = 48.dp),
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(
                     containerColor = MaterialTheme.colorScheme.primary,
@@ -1649,7 +1789,10 @@ internal fun RemoveFolderDialog(
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(
+                onClick = onDismiss,
+                modifier = Modifier.heightIn(min = 48.dp)
+            ) {
                 Text(if (isArabic) "إلغاء" else "Cancel")
             }
         }

@@ -39,6 +39,13 @@ dependencies {
     implementation(libs.androidx.core.ktx)
     implementation(libs.kotlinx.coroutines.android)
 
+    // CameraX for the document scanner (preview, capture, live
+    // boundary analysis). Apache License 2.0; see assets/licenses/.
+    implementation(libs.androidx.camera.core)
+    implementation(libs.androidx.camera.camera2)
+    implementation(libs.androidx.camera.lifecycle)
+    implementation(libs.androidx.camera.view)
+
     // OCR engine (Tesseract 5 via Tesseract4Android, standard variant;
     // JitPack, restricted by the content filter in settings.gradle.kts)
     // and on-device translation (ML Kit, Google Maven). Language data

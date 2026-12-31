@@ -1,0 +1,28 @@
+# WATHIQ PDF STUDIO - line endings and binary files.
+# Text files are stored with LF in the repository on every platform, so
+# shell scripts stay executable on Linux/macOS and diffs stay clean.
+* text=auto eol=lf
+
+# Windows batch files keep CRLF (cmd.exe requirement).
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Shell scripts always LF, including the Gradle wrapper.
+*.sh text eol=lf
+gradlew text eol=lf
+
+# Binary assets: never line-ending converted, never text-diffed.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.ttf binary
+*.otf binary
+*.traineddata binary
+*.so binary
+*.jar binary
+*.pdf binary
+*.keystore binary
+*.jks binary

@@ -87,6 +87,32 @@ internal object PdfiumNativeBridge {
     ): Long
 
     /**
+     * Creates a new PDF with one page per JPEG in [jpegs] (in
+     * order), each embedded unchanged as a DCTDecode stream
+     * (FPDFPage_New + FPDFPageObj_NewImageObj +
+     * FPDFImageObj_LoadJpegFileInline + FPDFPageObj_SetMatrix), and
+     * saves it to [destinationFd] (a writable regular file,
+     * truncated only once the document is ready to save). Wire
+     * ints: `[pageCount, then per page: jpegBytes, widthPx,
+     * heightPx]`; wire floats per page: `[pageWidthPoints,
+     * pageHeightPoints, imageXPoints, imageYPoints,
+     * imageWidthPoints, imageHeightPoints]`. The declared pixel
+     * dimensions are verified against each JPEG header natively.
+     * [progress] (nullable) is called on this same thread after
+     * each page; returning false aborts before saving. Returns
+     * bytes written (> 0) or -1 with [nativeLastError] set; -2
+     * means aborted by the progress callback. Native must not
+     * retain any array.
+     */
+    external fun nativeCreatePdfFromJpegs(
+        jpegs: Array<ByteArray>,
+        wireInts: IntArray,
+        wireFloats: FloatArray,
+        destinationFd: Int,
+        progress: PdfiumProgressCallback?
+    ): Long
+
+    /**
      * Lists the image XObjects on one page. On success returns
      * `[count, then 8 doubles per image: objectIndex, widthPx,
      * heightPx, rawBytes, filterCode, hasTransparency,
@@ -234,6 +260,15 @@ internal interface PdfiumNativeFunctions {
     ): Long = -1L
 
     /** Same default contract as [pageSize]/[renderPage]. */
+    fun createPdfFromJpegs(
+        jpegs: Array<ByteArray>,
+        wireInts: IntArray,
+        wireFloats: FloatArray,
+        destinationFd: Int,
+        progress: PdfiumProgressCallback?
+    ): Long = -1L
+
+    /** Same default contract as [pageSize]/[renderPage]. */
     fun pageImages(token: Long, pageIndex: Int): DoubleArray? = null
 
     /** Same default contract as [pageSize]/[renderPage]. */
@@ -308,6 +343,16 @@ internal object RealPdfiumNativeFunctions : PdfiumNativeFunctions {
         progress: PdfiumProgressCallback?
     ): Long = PdfiumNativeBridge.nativeBuildDocument(
         tokens, wireInts, destinationFd, progress
+    )
+
+    override fun createPdfFromJpegs(
+        jpegs: Array<ByteArray>,
+        wireInts: IntArray,
+        wireFloats: FloatArray,
+        destinationFd: Int,
+        progress: PdfiumProgressCallback?
+    ): Long = PdfiumNativeBridge.nativeCreatePdfFromJpegs(
+        jpegs, wireInts, wireFloats, destinationFd, progress
     )
 
     override fun pageImages(token: Long, pageIndex: Int): DoubleArray? =
@@ -466,6 +511,40 @@ internal fun encodePdfiumTextLayer(
         charOffset += item.text.length
     }
     return Triple(ints, floats, chars)
+}
+
+/**
+ * Encodes JPEG pages for [PdfiumNativeBridge.nativeCreatePdfFromJpegs].
+ * Ints: `[pageCount, then per page: jpegBytes, widthPx, heightPx]`;
+ * floats per page: `[pageWidthPoints, pageHeightPoints,
+ * imageXPoints, imageYPoints, imageWidthPoints, imageHeightPoints]`
+ * from [pdfiumJpegPageGeometry]. The JPEG arrays are passed by
+ * reference (the actor already snapshotted them); native copies
+ * each one and retains none. Native re-validates every value; this
+ * encoder assumes [isValidPdfiumJpegPages] already holds.
+ */
+internal fun encodePdfiumJpegPdf(
+    pages: List<PdfiumJpegPage>,
+    mode: PdfiumJpegPageSizeMode
+): Triple<Array<ByteArray>, IntArray, FloatArray> {
+    val jpegs = Array(pages.size) { pages[it].jpeg }
+    val ints = IntArray(1 + pages.size * 3)
+    ints[0] = pages.size
+    val floats = FloatArray(pages.size * 6)
+    pages.forEachIndexed { index, page ->
+        ints[1 + index * 3] = page.jpeg.size
+        ints[2 + index * 3] = page.widthPx
+        ints[3 + index * 3] = page.heightPx
+        val geometry = pdfiumJpegPageGeometry(page, mode)
+        val offset = index * 6
+        floats[offset] = geometry.pageWidthPoints
+        floats[offset + 1] = geometry.pageHeightPoints
+        floats[offset + 2] = geometry.imageXPoints
+        floats[offset + 3] = geometry.imageYPoints
+        floats[offset + 4] = geometry.imageWidthPoints
+        floats[offset + 5] = geometry.imageHeightPoints
+    }
+    return Triple(jpegs, ints, floats)
 }
 
 /**
@@ -735,6 +814,37 @@ internal class PdfiumNativeBridgePort(
             throw PdfiumActorException(mapNativeError(native.lastError()))
         }
         return PdfiumBuildResult(bytes, total)
+    }
+
+    override fun createPdfFromJpegs(
+        pages: List<PdfiumJpegPage>,
+        mode: PdfiumJpegPageSizeMode,
+        destination: Closeable,
+        onProgress: (done: Int, total: Int) -> Boolean
+    ): PdfiumBuildResult {
+        assertActorThread()
+        val descriptor = destination as? PdfiumDescriptorResource
+            ?: throw PdfiumActorException(PdfiumError.INVALID_HANDLE)
+        if (!isValidPdfiumJpegPages(pages, mode)) {
+            throw PdfiumActorException(PdfiumError.INVALID_HANDLE)
+        }
+        val (jpegs, wireInts, wireFloats) = encodePdfiumJpegPdf(pages, mode)
+        val bytes = native.createPdfFromJpegs(
+            jpegs, wireInts, wireFloats, descriptor.fd,
+            PdfiumProgressCallback(onProgress)
+        )
+        if (bytes == -2L) {
+            // Aborted by progress callback (cancellation): surface
+            // as a cancellation so the actor discards instead of
+            // reporting a bogus success/failure classification.
+            throw kotlinx.coroutines.CancellationException(
+                "JPEG-PDF creation aborted"
+            )
+        }
+        if (bytes <= 0L) {
+            throw PdfiumActorException(mapNativeError(native.lastError()))
+        }
+        return PdfiumBuildResult(bytes, pages.size)
     }
 
     override fun pageImages(

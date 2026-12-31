@@ -26,6 +26,7 @@ import com.wathiq.pdfstudio.core.common.preferences.resolveEffectiveLanguage
 import com.wathiq.pdfstudio.core.designsystem.theme.WathiqTheme
 import com.wathiq.pdfstudio.core.storage.preferences.UserPreferencesRepository
 import com.wathiq.pdfstudio.navigation.WathiqNavHost
+import com.wathiq.pdfstudio.update.UpdateManager
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
 
@@ -34,6 +35,12 @@ class MainActivity : ComponentActivity() {
 
     @Inject
     lateinit var userPreferencesRepository: UserPreferencesRepository
+
+    // Singleton update engine: injected here and handed to the nav host,
+    // which runs one automatic check on open and shows the HOME update
+    // dialog / Settings updates card from its state.
+    @Inject
+    lateinit var updateManager: UpdateManager
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -104,7 +111,7 @@ class MainActivity : ComponentActivity() {
                         themeMode = prefs.themeMode,
                         language = effectiveLanguage
                     ) {
-                        WathiqNavHost(language = effectiveLanguage)
+                        WathiqNavHost(language = effectiveLanguage, updateManager = updateManager)
                     }
                 }
             }

@@ -5,4 +5,7 @@
     <cache-path
         name="exports"
         path="exports/" />
+    <!-- Downloaded update APKs in cache/updates/ are deliberately NOT
+         exposed here: installation streams the file through a
+         PackageInstaller session, never through a content URI. -->
 </paths>
