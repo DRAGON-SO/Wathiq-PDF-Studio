@@ -71,11 +71,35 @@ class LocalRetrievalProvider : AssistantProvider {
 // Text normalisation / tokenisation (Arabic + English)
 // ---------------------------------------------------------------------
 
+/**
+ * Bidi controls, isolates and invisible format characters that
+ * PDF producers sprinkle through Arabic text. They carry no
+ * meaning here and must never split words, reach the display, or
+ * break extraction patterns: LRM/RLM/ALM, embeddings/overrides,
+ * isolates (LRI/RLI/FSI/PDI), deprecated format chars, word
+ * joiner and invisible operators, BOM/ZWNBSP, soft hyphen,
+ * combining grapheme joiner, Mongolian vowel separator and
+ * Hangul/Khmer filler format chars.
+ */
+internal fun isBidiOrInvisibleFormat(codePoint: Int): Boolean =
+    codePoint in 0x200B..0x200F ||
+        codePoint in 0x202A..0x202E ||
+        codePoint in 0x2060..0x2064 ||
+        codePoint in 0x2066..0x206F ||
+        codePoint == 0x061C ||
+        codePoint == 0xFEFF ||
+        codePoint == 0x00AD ||
+        codePoint == 0x034F ||
+        codePoint == 0x180E ||
+        codePoint == 0x115F || codePoint == 0x1160 ||
+        codePoint == 0x17B4 || codePoint == 0x17B5
+
 internal fun normalizeForSearch(raw: String): String {
     var s = Normalizer.normalize(raw, Normalizer.Form.NFKC).lowercase()
     val out = StringBuilder(s.length)
     for (ch in s) {
         when {
+            isBidiOrInvisibleFormat(ch.code) -> Unit
             // Arabic diacritics + tatweel
             ch in 'ً'..'ٟ' || ch == 'ٰ' || ch == 'ـ' -> Unit
             ch == 'إ' || ch == 'أ' || ch == 'آ' || ch == 'ٱ' -> out.append('ا')
@@ -99,13 +123,17 @@ internal fun tokenize(raw: String): List<String> =
 
 private val STOP_WORDS = setOf(
     // Arabic (normalised forms)
-    "في", "من", "الي", "على", "عن", "ان", "ما", "لا", "لم", "لن", "هو", "هي",
+    // Normalised forms only: إلى folds to الي, لدى to لدي, حتى to
+    // حتي — listing the un-normalised spelling would never match.
+    // على is NOT here: it folds onto the name علي, so it is
+    // filtered pre-normalisation in contentTokens instead.
+    "في", "من", "الي", "عن", "ان", "ما", "لا", "لم", "لن", "هو", "هي",
     "كان", "كانت", "يكون", "هذا", "هذه", "ذلك", "تلك", "التي", "الذي", "مع",
-    "بعد", "قبل", "عند", "لدى", "بين", "غير", "كل", "اي", "أي", "قد", "لقد",
+    "بعد", "قبل", "عند", "لدى", "بين", "غير", "كل", "اي", "قد", "لقد",
     "تم", "يتم", "كون", "ذو", "ذات", "نحو", "لدى", "لدي", "عليه", "عليها",
     "فيه", "فيها", "منه", "منها", "به", "بها", "له", "لها", "كما", "اذا",
-    "لو", "كي", "حتى", "ثم", "او", "أو", "ام", "بل", "لكن", "لاكن", "هل",
-    "ماذا", "متى", "اين", "كيف", "لماذا", "منذ", "خلال", "ضمن", "وفق",
+    "لو", "كي", "حتي", "ثم", "او", "ام", "بل", "لكن", "لاكن", "هل",
+    "ماذا", "متي", "اين", "كيف", "لماذا", "منذ", "خلال", "ضمن", "وفق",
     "حول", "ضد", "دون", "لدى", "عبر", "لدى", "لدى",
     // English
     "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with",
@@ -154,9 +182,32 @@ fun stemToken(token: String): String {
     return t
 }
 
+/**
+ * Stopwords whose normalised form collides with a real word —
+ * above all على (preposition) vs علي (a name). Checked on the
+ * raw token, diacritics stripped, before ى folds to ي.
+ */
+private val RAW_STOP_WORDS = setOf(
+    "على", "حتى", "متى", "إلى", "لدى", "أي", "أو", "إذا", "إن", "أن"
+)
+
 internal fun contentTokens(raw: String): List<String> =
-    tokenize(raw).filter { it.length > 1 && it !in STOP_WORDS }
-        .map(::stemToken).filter { it.length > 1 }
+    TOKEN_REGEX.findAll(
+        Normalizer.normalize(
+            // Strip diacritics/tatweel/bidi first (they would split
+            // words at the regex), but keep ى distinct from ي for
+            // the raw stopword check below.
+            raw.filter {
+                it !in 'ً'..'ٟ' && it != 'ٰ' && it != 'ـ' &&
+                    !isBidiOrInvisibleFormat(it.code)
+            },
+            Normalizer.Form.NFKC
+        ).lowercase()
+    ).map { it.value }
+        .filter { it !in RAW_STOP_WORDS }
+        .map { normalizeForSearch(it) }
+        .filter { it.length > 1 && it !in STOP_WORDS }
+        .map(::stemToken).filter { it.length > 1 }.toList()
 
 // ---------------------------------------------------------------------
 // Document index: sentence passages + BM25
@@ -174,6 +225,13 @@ class DocumentIndex(
     val indexedPageIndices: Set<Int> = pages.map { it.pageIndex }.toSet()
     val indexedPageCount: Int get() = indexedPageIndices.size
     val isComplete: Boolean get() = indexedPageCount >= totalPageCount
+    /**
+     * Cleaned page text (bidi/presentation forms/visual order/
+     * lam-alef repaired, running headers/footers removed) — the
+     * only text extraction may read; raw page text breaks its
+     * patterns and leaks format characters into results.
+     */
+    val cleanedPages: List<AssistantPageText>
     val passages: List<Passage>
     private val passageTokens: List<List<String>>
     private val passageTermFreq: List<Map<String, Int>>
@@ -221,6 +279,7 @@ class DocumentIndex(
             it >= 3 && it > sortedPages.size * 0.4
         }.keys
         val built = ArrayList<Passage>()
+        val cleanedBuilt = ArrayList<AssistantPageText>()
         var order = 0
         for (page in sortedPages) {
             val pageText = if (furniture.isEmpty()) {
@@ -230,12 +289,16 @@ class DocumentIndex(
                     .filter { normalizeForSearch(it.trim()) !in furniture }
                     .joinToString("\n")
             }
+            cleanedBuilt += AssistantPageText(
+                page.pageIndex, cleanAssistantText(pageText), page.source
+            )
             for (sentence in splitSentences(pageText)) {
                 if (sentence.length >= 3 && sentence.any { it.isLetter() }) {
                     built += Passage(page.pageIndex, sentence, order++)
                 }
             }
         }
+        cleanedPages = cleanedBuilt
         passages = built
         // Precompute once, linearly: frequencies, term sets and an
         // inverted index. Queries then score only passages containing a
@@ -408,8 +471,7 @@ fun cleanAssistantText(raw: String): String {
             ch == '\n' || ch == '\t' -> out.append(ch)
             ch.code < 0x20 || ch.code in 0x7F..0x9F -> Unit
             ch.code in 0xE000..0xF8FF -> Unit // private use (font glyphs)
-            ch.code in 0x200B..0x200F || ch.code in 0x202A..0x202E ||
-                ch.code == 0xFEFF || ch == '\u00AD' -> Unit
+            isBidiOrInvisibleFormat(ch.code) -> Unit
             ch in "•▪▫◆◇■□●○★☆✦✧➤➢►◄▲▼�" -> out.append(' ')
             ch == 'ـ' -> Unit // tatweel stretching
             else -> out.append(ch)
@@ -430,23 +492,57 @@ fun cleanAssistantText(raw: String): String {
  * Repairs lam-alef/shadda fragmentation seen in real Arabic PDFs:
  * standalone "ال" is extracted "لا" (the article never stands alone),
  * "إىل/عىل" is "إلى/على", "األول" is "الأول", and a word split after
- * a shadda ("كّم ات") is rejoined.
+ * a misplaced shadda ("كّم ات") is rejoined.
+ *
+ * Deliberately narrow — a false repair corrupts correct text:
+ * - a shadda word is joined to the next token ONLY for the
+ *   misplaced-shadda fragment shape (letter+shadda+letter, e.g.
+ *   "كّم") followed by a suffix fragment, or a long word ending in
+ *   shadda followed by a single-letter fragment ("الشدّ ة").
+ *   Complete words keep their space: "كلّ ما", "إنّ ما", "أيّ شيء",
+ *   "مرّ بنا" are never merged.
+ * - "ىل" is repaired only in the known prepositions إىل/عىل/لدىل,
+ *   never in names like "إسماعىل".
+ * - standalone "ال" becomes "لا" only before a verb-like word that
+ *   is not a grammar noun ("ال تنوين" in a grammar lesson stays).
  */
 fun fixLamAlefFragments(line: String): String {
     val tokens = line.split(Regex("\\s+")).filter { it.isNotEmpty() }
     if (tokens.isEmpty()) return line
+    // Standalone function words / suffix fragments, diacritic-free.
+    fun bare(token: String): String =
+        token.filter { it.code !in 0x064B..0x0652 && it.code != 0x0670 }
+            .trim('،', '.', '؛', ':', '؟', '!', '(', ')', '«', '»')
+    val functionWords = setOf(
+        "ما", "من", "في", "لا", "لم", "لن", "أن", "إن", "أو", "ثم",
+        "قد", "هو", "هي", "ذا", "كل", "أي", "عند", "بعد", "قبل",
+        "بين", "غير", "نحو", "لدى", "ذو", "ذات", "أم", "بل", "لكن"
+    )
+    val suffixFragments = setOf(
+        "ات", "ون", "ين", "ان", "ة", "ها", "هم", "هن", "كم", "كن",
+        "نا", "ني", "ي", "ا", "ت", "وا", "تم", "تن"
+    )
+    val grammarNouns = setOf(
+        "تنوين", "تعريف", "تأنيث", "تذكير", "نفي", "نهي", "جزم",
+        "نصب", "رفع", "جر", "نداء", "استفهام", "توكيد", "بدل"
+    )
+    fun isShaddaSplit(token: String, next: String): Boolean {
+        if (bare(next) in functionWords) return false
+        val misplacedShadda = token.length == 3 &&
+            token[1].code == 0x0651 &&
+            bare(next) in suffixFragments
+        val longWordSingleFragment = token.last().code == 0x0651 &&
+            bare(token).length >= 3 &&
+            bare(next).length == 1 &&
+            next.any { it in '\u0600'..'\u06FF' }
+        return misplacedShadda || longWordSingleFragment
+    }
     val out = ArrayList<String>()
     var i = 0
     while (i < tokens.size) {
         var token = tokens[i]
-        // Word split after a diacritic/shadda: join the next fragment.
         while (i + 1 < tokens.size &&
-            token.isNotEmpty() &&
-            (token.last().code == 0x0651 ||
-                (token.length <= 3 &&
-                    token.any { it.code == 0x0651 })) &&
-            tokens[i + 1].length <= 3 &&
-            tokens[i + 1].any { it in '\u0600'..'\u06FF' }
+            isShaddaSplit(token, tokens[i + 1])
         ) {
             // Extraction often puts the shadda before its letter
             // ("كّم"); restore letter+shadda order when joining.
@@ -458,18 +554,21 @@ fun fixLamAlefFragments(line: String): String {
         }
         val nextToken = tokens.getOrNull(i + 1)
         token = when {
-            // Standalone extracted "ال" is "لا" only before a verb-like
-            // word; "ال التعريف" in a grammar lesson stays untouched.
+            // Standalone extracted "ال" is "لا" only before a
+            // verb-like word; "ال التعريف"/"ال تنوين" in a grammar
+            // lesson stays untouched.
             token == "ال" && nextToken != null &&
                 !nextToken.startsWith("ال") &&
                 nextToken.length >= 3 &&
-                nextToken.first() in "يتنأ" -> "لا"
+                nextToken.first() in "يتنأ" &&
+                bare(nextToken) !in grammarNouns -> "لا"
             token.startsWith("األ") -> "الأ" + token.substring(3)
             token.startsWith("اإل") -> "الإ" + token.substring(3)
             token.startsWith("اال") && token.length > 3 ->
                 "الا" + token.substring(3)
-            token.endsWith("ىل") && token.length >= 3 ->
-                token.dropLast(2) + "لى"
+            token == "إىل" -> "إلى"
+            token == "عىل" -> "على"
+            token == "لدىل" -> "لدى"
             else -> token
         }
         out += token
@@ -1275,7 +1374,7 @@ object AssistantEngine {
             }
         )
         val map = LinkedHashMap<String, Found>()
-        for (page in index.pages) {
+        for (page in index.cleanedPages) {
             val text = normalizeDigits(page.text)
             for ((pattern, valid) in patterns) {
                 for (m in pattern.findAll(text)) {
@@ -1302,7 +1401,7 @@ object AssistantEngine {
                 "|(?<![\\p{L}\\d])\\d{4,}(?:\\.\\d+)?\\b"
         )
         val map = LinkedHashMap<String, Found>()
-        for (page in index.pages) {
+        for (page in index.cleanedPages) {
             val text = normalizeDigits(page.text)
             for (m in pattern.findAll(text)) {
                 val v = m.value.trim()
@@ -1348,7 +1447,7 @@ object AssistantEngine {
             "مع", "بعد", "قبل", "عند", "لدى", "بين", "كان", "كانت",
             "يكون", "أصبح", "ليس", "ليست", "هو", "هي", "هذا", "هذه",
             "الذي", "التي", "ما", "لا", "لم", "لن", "قد", "تم", "ثم",
-            "أو", "بل", "لكن", "حتى", "إذا", "لو", "عندما", "حيث",
+            "أو", "بل", "لكن", "حتي", "إذا", "لو", "عندما", "حيث",
             "كل", "أي", "غير", "نحو", "عبر", "ضمن", "خلال", "منذ",
             "حول", "ضد", "دون", "أمام", "خلف", "فوق", "تحت", "لديه",
             "عليه", "عليها", "إليه", "إليها", "فيه", "فيها", "منه",
@@ -1359,7 +1458,7 @@ object AssistantEngine {
         ).map { normalizeForSearch(it) }.toSet()
         val nameConnectors = setOf("بن", "ابن", "عبد", "آل", "أبو", "أم")
             .map { normalizeForSearch(it) }.toSet()
-        for (page in index.pages) {
+        for (page in index.cleanedPages) {
             for (m in arabicName.findAll(page.text)) {
                 // Stop at stop-words, and at a definite-article noun
                 // after at least two name words ("سلمان سليم الاجتماع"
@@ -1707,8 +1806,7 @@ fun glyphsToAssistantText(glyphs: List<AssistantGlyph>): String {
     val usable = glyphs.filter {
         it.unicode in 1..0x10FFFF && it.unicode !in 0xD800..0xDFFF &&
             (it.unicode >= 0x20 || it.unicode == '\n'.code) &&
-            it.unicode !in 0x202A..0x202E && it.unicode != 0x200E &&
-            it.unicode != 0x200F
+            !isBidiOrInvisibleFormat(it.unicode)
     }
     if (usable.isEmpty()) return ""
     fun isArabic(cp: Int): Boolean =

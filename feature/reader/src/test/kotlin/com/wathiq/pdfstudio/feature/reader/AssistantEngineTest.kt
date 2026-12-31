@@ -680,6 +680,32 @@ class AssistantEngineTest {
     }
 
     @Test
+    fun `lam alef repair never merges complete words`() {
+        // Negative cases: correct Arabic that a broad shadda-join
+        // would corrupt.
+        assertEquals("كلّ ما فعلته", fixLamAlefFragments("كلّ ما فعلته"))
+        assertEquals("إنّ ما حدث", fixLamAlefFragments("إنّ ما حدث"))
+        assertEquals("أنَّ ما قاله", fixLamAlefFragments("أنَّ ما قاله"))
+        assertEquals("أيّ شيء تريد", fixLamAlefFragments("أيّ شيء تريد"))
+        assertEquals("كلّ من حضر", fixLamAlefFragments("كلّ من حضر"))
+        assertEquals("مرّ بنا أمس", fixLamAlefFragments("مرّ بنا أمس"))
+        assertEquals("حبّ الوطن", fixLamAlefFragments("حبّ الوطن"))
+        // ىل repair only in known prepositions, never names.
+        assertEquals("إسماعىل", fixLamAlefFragments("إسماعىل"))
+        assertEquals("ذهب إلى على", fixLamAlefFragments("ذهب إىل عىل"))
+        // Grammar-lesson standalone article stays.
+        assertEquals("ال تنوين", fixLamAlefFragments("ال تنوين"))
+        assertEquals("ال نفي", fixLamAlefFragments("ال نفي"))
+        // Genuine fragmentation still repaired.
+        assertEquals("كمّات", fixLamAlefFragments("كّم ات"))
+        assertEquals("الشدّة", fixLamAlefFragments("الشدّ ة"))
+        assertEquals(
+            "لا يحرر الضوء",
+            fixLamAlefFragments("ال يحرر الضوء")
+        )
+    }
+
+    @Test
     fun `vocalized arabic and signs and symbols preserved`() {
         assertEquals("فِي بيت", fixLamAlefFragments("فِي بيت"))
         assertEquals("كَانَ فِي", fixLamAlefFragments("كَانَ فِي"))
@@ -698,6 +724,46 @@ class AssistantEngineTest {
         assertTrue(doc.passages.any { it.text.contains("-5") })
         assertTrue(doc.passages.any { it.text.contains("✓") })
         assertTrue(doc.passages.any { it.text.contains("x^2") })
+    }
+
+    @Test
+    fun `stopwords match after normalisation`() {
+        // على/حتى/متى fold to علي/حتي/متي; the stop list must use
+        // the folded forms or these words pollute retrieval.
+        val tokens = contentTokens("على النبات حتى متى ينمو")
+        assertFalse(tokens.contains("علي"))
+        assertFalse(tokens.contains("حتي"))
+        assertFalse(tokens.contains("متي"))
+        assertTrue(tokens.isNotEmpty())
+        // But علي the name survives: only على the preposition goes.
+        assertTrue(contentTokens("علي طالب نشيط").contains("علي"))
+        assertFalse(contentTokens("على الطاولة كتاب").contains("علي"))
+    }
+
+    @Test
+    fun `bidi isolates stripped and extraction reads cleaned text`() {
+        val raw = "قال الأستاذ سل\u2066مان سليم\u2069 في " +
+            "12\u2067 مارس 2026 وبلغت نسبة النجاح 85\u2069% " +
+            "في الفصل الأول من العام الدراسي الحالي."
+        val cleaned = cleanAssistantText(raw)
+        assertFalse(cleaned.contains("\u2066"))
+        assertFalse(cleaned.contains("\u2069"))
+        assertTrue(cleaned.contains("سلمان سليم"))
+        val doc = DocumentIndex(
+            listOf(
+                AssistantPageText(0, raw, AssistantPageSource.TEXT_LAYER)
+            )
+        )
+        val names = AssistantEngine.extractNames(doc, true)
+        assertTrue(names.text.contains("سلمان سليم"))
+        val dates = AssistantEngine.extractDates(doc, true)
+        assertTrue(dates.text.contains("12 مارس 2026"))
+        val numbers = AssistantEngine.extractNumbers(doc, true)
+        assertTrue(numbers.text.contains("85%"))
+        // No format character leaks into any extracted result.
+        for (answer in listOf(names, dates, numbers)) {
+            assertFalse(answer.text.any { isBidiOrInvisibleFormat(it.code) })
+        }
     }
 
     @Test

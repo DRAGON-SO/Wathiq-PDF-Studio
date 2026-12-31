@@ -87,6 +87,7 @@ import com.wathiq.pdfstudio.core.storage.assistant.DefaultAssistantChatRepositor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.ensureActive
@@ -109,18 +110,89 @@ import kotlinx.coroutines.yield
  * retrieved passages only. Voice uses the device speech engines.
  */
 
-/** Citation chips only for pages the model actually referenced. */
-private fun referencedCitations(
-    answerText: String,
-    passages: List<Passage>
-): List<AssistantCitation> {
-    val referenced = Regex("(?:صفحة|p\\.)\\s*(\\d+)")
-        .findAll(answerText)
-        .mapNotNull { it.groupValues[1].toIntOrNull()?.minus(1) }
-        .toSet()
-    val chosen = passages.filter { it.pageIndex in referenced }
-        .ifEmpty { passages }
-    return chosen.map { AssistantCitation(it.pageIndex, it.text) }
+/**
+ * Label appended to EVERY locally-produced answer when the user
+ * chose a non-local engine — summary/extract/quiz/compare and
+ * non-generative questions stay local even in Nano/Gemini mode,
+ * and that must never pass silently as the chosen engine.
+ */
+internal fun localAnswerLabel(
+    mode: AssistantMode,
+    arabic: Boolean
+): String = when (mode) {
+    AssistantMode.LOCAL -> ""
+    AssistantMode.NANO -> if (arabic) {
+        "\n\n(وسم: هذه إجابة محلية استرجاعية، ليست Gemini Nano، " +
+            "رغم اختيارك Nano محركاً.)"
+    } else {
+        "\n\n(Label: this is a local retrieval answer, not " +
+            "Gemini Nano, although Nano is your chosen engine.)"
+    }
+    AssistantMode.GEMINI_API -> if (arabic) {
+        "\n\n(وسم: هذه إجابة محلية استرجاعية، ليست Gemini، " +
+            "رغم اختيارك Gemini بمفتاحك محركاً.)"
+    } else {
+        "\n\n(Label: this is a local retrieval answer, not " +
+            "Gemini, although Gemini with your key is your chosen engine.)"
+    }
+}
+
+/**
+ * Voice transcript appended to the draft that existed when
+ * listening started — recognition never replaces typed text.
+ */
+internal fun mergeVoiceDraft(base: String, transcript: String): String {
+    val spoken = transcript.trim()
+    if (spoken.isEmpty()) return base
+    if (base.isBlank()) return spoken
+    return if (base.endsWith(" ") || base.endsWith("\n")) {
+        base + spoken
+    } else {
+        "$base $spoken"
+    }
+}
+
+/**
+ * Builds a displayable model answer: Markdown stripped (display,
+ * saved chat and speech all use this same text), citation chips
+ * only for pages actually referenced within the support passages
+ * (Arabic-Indic digits understood), and an explicit warning when
+ * the model cited nothing or cited pages it was never sent.
+ */
+private fun modelAnswer(
+    headerAr: String,
+    headerEn: String,
+    rawText: String,
+    passages: List<Passage>,
+    arabic: Boolean
+): AssistantAnswer {
+    val cleaned = cleanModelMarkdown(rawText)
+    val check = checkModelCitations(cleaned, passages)
+    val warning = when {
+        check.mentionedNone -> if (arabic) {
+            "\n\n(تنبيه: لم يذكر النموذج أي مرجع صفحة، لذا لا توجد " +
+                "روابط صفحات موثوقة لهذه الإجابة — تحقق منها في المستند.)"
+        } else {
+            "\n\n(Warning: the model cited no page, so this answer " +
+                "has no trustworthy page links — verify it in the document.)"
+        }
+        check.unsupportedPages.isNotEmpty() -> if (arabic) {
+            "\n\n(تنبيه: ذكر النموذج صفحة/صفحات " +
+                check.unsupportedPages.joinToString("، ") +
+                " وهي ليست ضمن المقاطع المرسلة إليه، فتجاهلت روابطها " +
+                "ولا تُعد مرجعاً موثوقاً.)"
+        } else {
+            "\n\n(Warning: the model cited page(s) " +
+                check.unsupportedPages.joinToString(", ") +
+                " which were not among the passages sent to it; " +
+                "those links were ignored and are not trustworthy.)"
+        }
+        else -> ""
+    }
+    return AssistantAnswer(
+        text = (if (arabic) headerAr else headerEn) + cleaned + warning,
+        citations = check.citations
+    )
 }
 
 private data class PendingGeminiSend(
@@ -332,6 +404,14 @@ internal fun AssistantPanel(
         mutableStateOf<NanoStatus?>(null)
     }
     var nanoDownloading by remember(session) { mutableStateOf(false) }
+    var nanoProgress by remember(session) {
+        mutableStateOf<NanoDownloadProgress?>(null)
+    }
+    var nanoNote by remember(session) { mutableStateOf<String?>(null) }
+    var showNanoDownloadConfirm by remember(session) {
+        mutableStateOf(false)
+    }
+    val nanoDownloadJob = remember(session) { arrayOfNulls<Job>(1) }
     LaunchedEffect(session) {
         nanoStatus = AssistantNano.status()
     }
@@ -348,18 +428,59 @@ internal fun AssistantPanel(
     var listening by remember(session) { mutableStateOf(false) }
     var voiceError by remember(session) { mutableStateOf<String?>(null) }
     var ttsTick by remember(session) { mutableIntStateOf(0) }
-    val speechOutput = remember(context) {
+    val speechOutput = remember(session) {
         AssistantSpeechOutput(context) { ttsTick++ }
     }
-    val speechInput = remember(context) {
+    // Draft protection for voice input: recognition appends to the
+    // draft present when listening started, and if the user edits
+    // the field mid-session their correction wins — partials stop
+    // applying and the final transcript is shown as a note instead
+    // of trampling the edit.
+    val voiceDraft = remember(session) {
+        object {
+            var base: String = ""
+            var applied: String = ""
+            var userEdited: Boolean = false
+        }
+    }
+    val speechInput = remember(session) {
         AssistantSpeechInput(
             context = context,
-            onPartial = { input = it.take(1000) },
-            onFinal = { input = it.take(1000) },
-            onError = { voiceError = it },
+            onPartial = { text ->
+                if (!voiceDraft.userEdited) {
+                    val merged = mergeVoiceDraft(voiceDraft.base, text)
+                        .take(1000)
+                    voiceDraft.applied = merged
+                    input = merged
+                }
+            },
+            onFinal = { text ->
+                if (voiceDraft.userEdited) {
+                    voiceError = t(
+                        "وصل نص صوتي ولم أغيّر مسودتك لأنك عدّلتها أثناء الاستماع: «$text»",
+                        "Voice text arrived but I did not change your draft because you edited it while listening: \u201C$text\u201D"
+                    )
+                } else {
+                    val merged = mergeVoiceDraft(voiceDraft.base, text)
+                        .take(1000)
+                    voiceDraft.applied = merged
+                    input = merged
+                }
+                voiceDraft.userEdited = false
+            },
+            onError = {
+                voiceDraft.userEdited = false
+                voiceError = it
+            },
             onListeningChanged = { listening = it },
             onNote = { voiceError = it }
         )
+    }
+    fun beginSpeech() {
+        voiceDraft.base = input
+        voiceDraft.applied = input
+        voiceDraft.userEdited = false
+        speechInput.start(voiceLanguage, isArabic)
     }
     DisposableEffect(session) {
         onDispose {
@@ -372,7 +493,7 @@ internal fun AssistantPanel(
     ) { granted ->
         if (granted) {
             voiceError = null
-            speechInput.start(voiceLanguage, isArabic)
+            beginSpeech()
         } else {
             voiceError = t(
                 "لم يُمنح إذن الميكروفون، لذا لا يمكن التعرف على الكلام. يمكنك الكتابة، أو منح الإذن من إعدادات التطبيق.",
@@ -386,7 +507,7 @@ internal fun AssistantPanel(
             context, Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         if (granted) {
-            speechInput.start(voiceLanguage, isArabic)
+            beginSpeech()
         } else {
             micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
         }
@@ -401,8 +522,8 @@ internal fun AssistantPanel(
             )
         } else if (speechOutput.localeFallback) {
             voiceError = t(
-                "تنبيه: صوت اللهجة المطلوبة (${voiceLanguage.tag}) غير متاح في محرك جهازك، فاستُخدم صوت عربي عام. نزّل صوت ${voiceLanguage.tag} من إعدادات النطق.",
-                "Note: the requested dialect voice (${voiceLanguage.tag}) is unavailable in your device engine, so a general Arabic voice is used. Download the ${voiceLanguage.tag} voice in TTS settings."
+                "تنبيه: لم يؤكّد محرك جهازك صوت ${voiceLanguage.tag} بالضبط (قد يملك عربية بلهجة أخرى فقط)، فاستُخدم صوت عربي عام ولا ندّعي أنه ${voiceLanguage.tag}. نزّل صوت ${voiceLanguage.tag} من إعدادات النطق إن أردته.",
+                "Note: your device engine did not confirm an exact ${voiceLanguage.tag} voice (it may only have another Arabic variant), so a general Arabic voice is used and is not claimed to be ${voiceLanguage.tag}. Download the ${voiceLanguage.tag} voice in TTS settings if you want it."
             )
         }
     }
@@ -562,6 +683,7 @@ internal fun AssistantPanel(
     ) {
         if (question.isEmpty() || answering) return
         val activeIndex = index
+        val modeAtAsk = geminiSettings.mode
         input = ""
         answering = true
         scope.launch {
@@ -590,14 +712,12 @@ internal fun AssistantPanel(
                         )
                         val nanoText = AssistantNano.generate(prompt)
                         if (nanoText != null) {
-                            AssistantAnswer(
-                                text = t(
-                                    "إجابة Gemini Nano على جهازك (تجريبية للعربية) من مقاطع المستند المرسلة إليه محلياً — تحقق من المراجع:\n",
-                                    "Gemini Nano on-device answer (experimental for Arabic) from the document passages — verify against the references:\n"
-                                ) + nanoText,
-                                citations = referencedCitations(
-                                    nanoText, geminiPassages
-                                )
+                            modelAnswer(
+                                headerAr = "إجابة Gemini Nano على جهازك (تجريبية للعربية) من مقاطع المستند المرسلة إليه محلياً — تحقق من المراجع:\n",
+                                headerEn = "Gemini Nano on-device answer (experimental for Arabic) from the document passages — verify against the references:\n",
+                                rawText = nanoText,
+                                passages = geminiPassages,
+                                arabic = isArabic
                             )
                         } else {
                             val local = withContext(Dispatchers.Default) {
@@ -607,7 +727,7 @@ internal fun AssistantPanel(
                                 text = local.text + "\n\n" + t(
                                     "(Gemini Nano غير متاح أو لم يرد على هذا الجهاز الآن، فأجبت محلياً. تحقق من حالته في الإعدادات.)",
                                     "(Gemini Nano is unavailable or did not respond on this device, so I answered locally. Check its status in settings.)"
-                                )
+                                ) + localAnswerLabel(modeAtAsk, isArabic)
                             )
                         }
                     }
@@ -621,7 +741,7 @@ internal fun AssistantPanel(
                                 text = local.text + "\n\n" + t(
                                     "(تعذّر قراءة مفتاح Gemini المحفوظ، فأجبت محلياً.)",
                                     "(The saved Gemini key could not be read, so I answered locally.)"
-                                )
+                                ) + localAnswerLabel(modeAtAsk, isArabic)
                             )
                         } else {
                             val prompt = buildGeminiPrompt(
@@ -635,14 +755,12 @@ internal fun AssistantPanel(
                                     prompt, isArabic
                                 )
                             }) {
-                                is GeminiResult.Success -> AssistantAnswer(
-                                    text = t(
-                                        "إجابة Gemini بمفتاحك من المقاطع المرسلة — تحقق من المراجع:\n",
-                                        "Gemini answer with your key from the sent passages — verify against the references:\n"
-                                    ) + result.text,
-                                    citations = referencedCitations(
-                                        result.text, geminiPassages
-                                    )
+                                is GeminiResult.Success -> modelAnswer(
+                                    headerAr = "إجابة Gemini بمفتاحك من المقاطع المرسلة — تحقق من المراجع:\n",
+                                    headerEn = "Gemini answer with your key from the sent passages — verify against the references:\n",
+                                    rawText = result.text,
+                                    passages = geminiPassages,
+                                    arabic = isArabic
                                 )
                                 is GeminiResult.Failure -> {
                                     val local = withContext(
@@ -657,14 +775,23 @@ internal fun AssistantPanel(
                                             result.message + " " + t(
                                                 "أجبت محلياً بدلاً من ذلك.)",
                                                 "I answered locally instead.)"
+                                            ) + localAnswerLabel(
+                                                modeAtAsk, isArabic
                                             )
                                     )
                                 }
                             }
                         }
                     }
-                    else -> withContext(Dispatchers.Default) {
-                        provider.answer(activeIndex, question, isArabic)
+                    else -> {
+                        val local = withContext(Dispatchers.Default) {
+                            provider.answer(activeIndex, question, isArabic)
+                        }
+                        local.copy(
+                            text = local.text + localAnswerLabel(
+                                modeAtAsk, isArabic
+                            )
+                        )
                     }
                 }
                 // Coverage of the exact snapshot that answered.
@@ -736,8 +863,7 @@ internal fun AssistantPanel(
         // exactly which pages' passages would be sent.
         val activeIndex = index
         if (geminiSettings.mode == AssistantMode.NANO &&
-            nanoStatus != NanoStatus.UNAVAILABLE &&
-            nanoStatus != NanoStatus.DOWNLOADABLE &&
+            nanoStatus == NanoStatus.AVAILABLE &&
             activeIndex?.hasText == true &&
             AssistantEngine.isGenerativeCandidate(question)
         ) {
@@ -828,19 +954,19 @@ internal fun AssistantPanel(
                             text = t(
                                 when (geminiSettings.mode) {
                                     AssistantMode.NANO ->
-                                        "Gemini Nano على الجهاز إن توفر، وإلا محلي موسوم — صوت فصحى/مصرية"
+                                        "Gemini Nano على الجهاز (اخترته أنت) إن توفر، وإلا محلي موسوم"
                                     AssistantMode.GEMINI_API ->
                                         "Gemini بمفتاحك — مقاطع مختارة فقط بعد موافقتك كل مرة"
                                     AssistantMode.LOCAL ->
-                                        "محلي استرجاعي موسوم، ليس Gemini — صوت فصحى/مصرية"
+                                        "محلي استرجاعي موسوم (الافتراضي)، ليس Gemini"
                                 },
                                 when (geminiSettings.mode) {
                                     AssistantMode.NANO ->
-                                        "Gemini Nano on-device if available, else labelled local — fusha/Egyptian voice"
+                                        "Gemini Nano on-device (your choice) if available, else labelled local"
                                     AssistantMode.GEMINI_API ->
                                         "Gemini with your key — selected passages only, after consent each time"
                                     AssistantMode.LOCAL ->
-                                        "Labelled local retrieval, not Gemini — fusha/Egyptian voice"
+                                        "Labelled local retrieval (default), not Gemini"
                                 }
                             ),
                             style = MaterialTheme.typography.bodySmall,
@@ -1005,7 +1131,7 @@ internal fun AssistantPanel(
                     Spacer(Modifier.height(12.dp))
                     Text(
                         text = t(
-                            "اسأل عن هذا المستند كتابة أو صوتاً (فصحى/مصرية)، أو اختر إجراءً سريعاً.\nالإجابات مؤسسة على مقاطع المستند مع أرقام الصفحات، والتلخيص والاستخراج والاختبار محلي دائماً، وإن لم توجد إجابة سأقول ذلك صراحة.",
+                            "اسأل عن هذا المستند كتابة أو صوتاً، أو اختر إجراءً سريعاً.\nالإجابات مؤسسة على مقاطع المستند مع أرقام الصفحات، والتلخيص والاستخراج والاختبار محلي دائماً، وإن لم توجد إجابة سأقول ذلك صراحة.",
                             "Ask about this document, or pick a quick action below.\nEvery answer quotes the text with its page number; if the document has no answer, I will say so plainly."
                         ),
                         style = MaterialTheme.typography.bodyMedium
@@ -1095,7 +1221,9 @@ internal fun AssistantPanel(
             ) {
                 val voiceOptions = listOf(
                     AssistantVoiceLanguage.FUSHA to t("فصحى", "Fusha"),
-                    AssistantVoiceLanguage.EGYPTIAN to t("مصرية", "Egyptian"),
+                    AssistantVoiceLanguage.EGYPTIAN to t(
+                        "ar-EG طلباً", "ar-EG request"
+                    ),
                     AssistantVoiceLanguage.ENGLISH to "English"
                 )
                 for ((option, label) in voiceOptions) {
@@ -1118,8 +1246,8 @@ internal fun AssistantPanel(
                         style = MaterialTheme.typography.bodySmall,
                         color = ReaderPalette.TealStrong
                     )
-                    TextButton(onClick = { speechInput.stop() }) {
-                        Text(t("إيقاف الاستماع", "Stop listening"))
+                    TextButton(onClick = { speechInput.finish(isArabic) }) {
+                        Text(t("إنهاء الاستماع", "Finish listening"))
                     }
                 }
                 if (speechOutput.isSpeaking) {
@@ -1152,8 +1280,8 @@ internal fun AssistantPanel(
             }
             Text(
                 text = t(
-                    "الصوت: قد تعالج خدمة التعرف في جهازك الصوت عبر الإنترنت ما لم تتوفر حزمة تعرف على الجهاز. يظهر النص لتصحيحه قبل أي إرسال.",
-                    "Voice: your device recognition service may process audio online unless an on-device pack is available. Text appears for correction before any sending."
+                    "الصوت: التعرف يطلب ar-SA/ar-EG من محرك جهازك دون أي ضمان أو إثبات للهجة؛ قد يستخدم المحرك عربية عامة. النطق بالمصرية فقط إن أكّد المحرك صوت ar-EG بالضبط، وإلا يُعلن البديل. قد تعالج خدمة التعرف الصوت عبر الإنترنت ما لم تتوفر حزمة على الجهاز. يظهر النص لتصحيحه قبل أي إرسال.",
+                    "Voice: recognition requests ar-SA/ar-EG from your device engine with no guarantee or proof of dialect; the engine may use general Arabic. Speech is Egyptian only if the engine confirms an exact ar-EG voice, otherwise the fallback is announced. Recognition may process audio online unless an on-device pack exists. Text appears for correction before any sending."
                 ),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1177,7 +1305,13 @@ internal fun AssistantPanel(
             ) {
                 OutlinedTextField(
                     value = input,
-                    onValueChange = { input = it.take(1000) },
+                    onValueChange = { value ->
+                        val next = value.take(1000)
+                        if (listening && next != voiceDraft.applied) {
+                            voiceDraft.userEdited = true
+                        }
+                        input = next
+                    },
                     modifier = Modifier
                         .weight(1f)
                         .semantics {
@@ -1202,7 +1336,11 @@ internal fun AssistantPanel(
                 Spacer(Modifier.width(4.dp))
                 IconButton(
                     onClick = {
-                        if (listening) speechInput.stop() else startListening()
+                        if (listening) {
+                            speechInput.finish(isArabic)
+                        } else {
+                            startListening()
+                        }
                     },
                     enabled = !answering,
                     modifier = Modifier.size(52.dp)
@@ -1246,6 +1384,21 @@ internal fun AssistantPanel(
     }
 
     if (showSettings) {
+        // Draft settings: NOTHING here is persisted until Save.
+        // Cancel (or dismiss) discards voice, mode, Gemini and a
+        // pending key deletion alike.
+        var draftVoiceLanguage by remember(showSettings) {
+            mutableStateOf(voiceLanguage)
+        }
+        var draftSpeechRate by remember(showSettings) {
+            mutableFloatStateOf(speechRate)
+        }
+        var draftAutoRead by remember(showSettings) {
+            mutableStateOf(autoRead)
+        }
+        var draftMode by remember(showSettings) {
+            mutableStateOf(geminiSettings.mode)
+        }
         var geminiEnabled by remember(showSettings) {
             mutableStateOf(geminiSettings.enabled)
         }
@@ -1253,6 +1406,19 @@ internal fun AssistantPanel(
             mutableStateOf(geminiSettings.model)
         }
         var geminiKeyInput by remember(showSettings) { mutableStateOf("") }
+        var pendingKeyDelete by remember(showSettings) {
+            mutableStateOf(false)
+        }
+        var showDeleteKeyConfirm by remember(showSettings) {
+            mutableStateOf(false)
+        }
+        var settingsError by remember(showSettings) {
+            mutableStateOf<String?>(null)
+        }
+        // A key counts only if it will exist after Save: newly typed,
+        // or already saved and not pending deletion.
+        val effectiveHasKey = geminiKeyInput.isNotBlank() ||
+            (geminiSettings.hasKey && !pendingKeyDelete)
         AlertDialog(
             onDismissRequest = { showSettings = false },
             title = {
@@ -1267,8 +1433,17 @@ internal fun AssistantPanel(
                     Column(modifier = Modifier.fillMaxWidth()) {
                         Text(
                             t(
-                                "لغة الصوت (تُحفظ): الفصحى ar-SA أو المصرية ar-EG إن وفّرها محرك جهازك، وإلا يُعلن البديل العام. دقة الفهم والنطق تعتمد على محرك جهازك وحزم لغته، ولا ندّعي دقة مقاسة على جهازك.",
-                                "Voice language (saved): fusha ar-SA or Egyptian ar-EG if your device engine provides it, otherwise the general fallback is announced. Recognition/TTS quality depends on your device engine and language packs; we do not claim measured accuracy on your device."
+                                "كل التغييرات هنا مؤقتة ولا تُحفظ إلا بزر «حفظ»؛ «إلغاء» يلغيها كلها.",
+                                "All changes here are temporary and are saved only with Save; Cancel discards them all."
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Text(
+                            t(
+                                "لغة الصوت: التعرف يطلب ar-SA (فصحى) أو ar-EG من محرك جهازك دون ضمان أو إثبات للهجة — قد يستخدم المحرك عربية عامة ولا ندّعي مصرية في التعرف. النطق بالمصرية فقط إن أكّد المحرك صوت ar-EG بالضبط، وإلا يُعلن البديل العام. دقة الفهم والنطق تعتمد على محرك جهازك وحزم لغته، ولا ندّعي دقة مقاسة على جهازك.",
+                                "Voice language: recognition requests ar-SA (fusha) or ar-EG from your device engine with no guarantee or proof of dialect — the engine may use general Arabic, and we never claim Egyptian recognition. Speech is Egyptian only if the engine confirms an exact ar-EG voice, otherwise the general fallback is announced. Quality depends on your device engine and language packs; we do not claim measured accuracy on your device."
                             ),
                             style = MaterialTheme.typography.bodySmall
                         )
@@ -1276,18 +1451,17 @@ internal fun AssistantPanel(
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             val options = listOf(
                                 AssistantVoiceLanguage.FUSHA to t("فصحى", "Fusha"),
-                                AssistantVoiceLanguage.EGYPTIAN to t("مصرية", "Egyptian"),
+                                AssistantVoiceLanguage.EGYPTIAN to t(
+                                    "ar-EG طلباً", "ar-EG request"
+                                ),
                                 AssistantVoiceLanguage.ENGLISH to "English"
                             )
                             for ((option, label) in options) {
                                 AssistChip(
-                                    onClick = {
-                                        voiceLanguage = option
-                                        voicePrefs.language = option
-                                    },
+                                    onClick = { draftVoiceLanguage = option },
                                     label = {
                                         Text(
-                                            if (voiceLanguage == option) {
+                                            if (draftVoiceLanguage == option) {
                                                 "✓ $label"
                                             } else {
                                                 label
@@ -1300,15 +1474,12 @@ internal fun AssistantPanel(
                         Spacer(Modifier.height(8.dp))
                         Text(
                             t("سرعة النطق", "Speech rate") +
-                                ": ${"%.1f".format(speechRate)}x",
+                                ": ${"%.1f".format(draftSpeechRate)}x",
                             style = MaterialTheme.typography.bodySmall
                         )
                         Slider(
-                            value = speechRate,
-                            onValueChange = {
-                                speechRate = it
-                                voicePrefs.speechRate = it
-                            },
+                            value = draftSpeechRate,
+                            onValueChange = { draftSpeechRate = it },
                             valueRange = 0.6f..1.6f,
                             steps = 9
                         )
@@ -1319,17 +1490,14 @@ internal fun AssistantPanel(
                                 style = MaterialTheme.typography.bodySmall
                             )
                             Switch(
-                                checked = autoRead,
-                                onCheckedChange = {
-                                    autoRead = it
-                                    voicePrefs.autoRead = it
-                                }
+                                checked = draftAutoRead,
+                                onCheckedChange = { draftAutoRead = it }
                             )
                         }
 
                         Spacer(Modifier.height(12.dp))
                         Text(
-                            t("محرك الإجابة", "Answer engine"),
+                            t("محرك الإجابة (الافتراضي: المحلي حتى تختار وتحفظ)", "Answer engine (default: local, until you choose and save)"),
                             style = MaterialTheme.typography.bodySmall,
                             fontWeight = FontWeight.Bold
                         )
@@ -1340,23 +1508,23 @@ internal fun AssistantPanel(
                             )
                         ) {
                             val modes = listOf(
+                                AssistantMode.LOCAL to t("محلي فقط", "Local only"),
                                 AssistantMode.NANO to t(
                                     "Gemini Nano على الجهاز", "Gemini Nano on-device"
                                 ),
                                 AssistantMode.GEMINI_API to t(
                                     "Gemini بمفتاحي", "Gemini with my key"
-                                ),
-                                AssistantMode.LOCAL to t("محلي فقط", "Local only")
+                                )
                             )
                             for ((mode, label) in modes) {
                                 AssistChip(
                                     onClick = {
-                                        geminiStore.saveMode(mode)
-                                        geminiSettings = geminiStore.settings()
+                                        draftMode = mode
+                                        settingsError = null
                                     },
                                     label = {
                                         Text(
-                                            if (geminiSettings.mode == mode) {
+                                            if (draftMode == mode) {
                                                 "✓ $label"
                                             } else {
                                                 label
@@ -1373,8 +1541,12 @@ internal fun AssistantPanel(
                                     "Gemini Nano status: available on this device now. Arabic is experimental in it; answers are grounded in document passages with references."
                                 )
                                 NanoStatus.DOWNLOADABLE -> t(
-                                    "حالة Gemini Nano: جهازك يدعمه لكن النموذج يحتاج تنزيلاً عبر AICore.",
-                                    "Gemini Nano status: your device supports it but the model needs downloading via AICore."
+                                    "حالة Gemini Nano: جهازك يدعمه لكن النموذج يحتاج تنزيلاً عبر AICore. لن يُنزَّل ولن يُستخدم إلا باختيارك.",
+                                    "Gemini Nano status: your device supports it but the model needs downloading via AICore. It is neither downloaded nor used unless you choose it."
+                                )
+                                NanoStatus.DOWNLOADING -> t(
+                                    "حالة Gemini Nano: التنزيل جارٍ عبر AICore الآن.",
+                                    "Gemini Nano status: downloading via AICore now."
                                 )
                                 NanoStatus.UNAVAILABLE -> t(
                                     "حالة Gemini Nano: غير متاح على هذا الجهاز/النظام الآن، فيعمل المحلي الموسوم أو Gemini بمفتاحك.",
@@ -1387,32 +1559,67 @@ internal fun AssistantPanel(
                             },
                             style = MaterialTheme.typography.bodySmall
                         )
-                        if (nanoStatus == NanoStatus.DOWNLOADABLE) {
+                        if (nanoDownloading) {
+                            Spacer(Modifier.height(8.dp))
+                            val progress = nanoProgress
+                            val total = progress?.totalBytes
+                            if (progress != null && total != null && total > 0) {
+                                LinearProgressIndicator(
+                                    progress = {
+                                        (progress.downloadedBytes.toFloat() /
+                                            total.toFloat())
+                                            .coerceIn(0f, 1f)
+                                    },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    t(
+                                        "جارٍ تنزيل نموذج Nano: ${progress.downloadedBytes / 1_000_000} من ${total / 1_000_000} MB تقريباً.",
+                                        "Downloading the Nano model: about ${progress.downloadedBytes / 1_000_000} of ${total / 1_000_000} MB."
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            } else {
+                                LinearProgressIndicator(
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                                Text(
+                                    t(
+                                        "جارٍ تنزيل نموذج Nano عبر AICore… لم يُعلن الحجم الكلي بعد.",
+                                        "Downloading the Nano model via AICore… total size not announced yet."
+                                    ),
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                            }
+                            TextButton(onClick = {
+                                nanoDownloadJob[0]?.cancel()
+                            }) {
+                                Text(
+                                    t(
+                                        "إلغاء التنزيل (قد يكمله AICore في الخلفية)",
+                                        "Cancel download (AICore may finish it in the background)"
+                                    )
+                                )
+                            }
+                        } else if (nanoStatus == NanoStatus.DOWNLOADABLE) {
                             TextButton(
-                                onClick = {
-                                    scope.launch {
-                                        nanoDownloading = true
-                                        nanoStatus = AssistantNano.download()
-                                        nanoDownloading = false
-                                    }
-                                },
-                                enabled = !nanoDownloading
+                                onClick = { showNanoDownloadConfirm = true }
                             ) {
                                 Text(
-                                    if (nanoDownloading) {
-                                        t(
-                                            "جارٍ تنزيل النموذج عبر AICore…",
-                                            "Downloading the model via AICore…"
-                                        )
-                                    } else {
-                                        t(
-                                            "تنزيل نموذج Gemini Nano على الجهاز",
-                                            "Download Gemini Nano model on-device"
-                                        )
-                                    }
+                                    t(
+                                        "تنزيل نموذج Gemini Nano على الجهاز…",
+                                        "Download Gemini Nano model on-device…"
+                                    )
                                 )
                             }
                         }
+                        if (nanoNote != null) {
+                            Text(
+                                nanoNote!!,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
+                        Spacer(Modifier.height(8.dp))
                         Text(
                             t(
                                 "Gemini الحقيقي اختياري بمفتاحك أنت من Google AI Studio. لا مفتاح مضمّناً في التطبيق. يُحفظ مفتاحك مشفّراً بمفتاح Android Keystore على جهازك فقط، ولا يُرسل شيء إلا بعد موافقتك قبل كل سؤال، وحينها تُرسل المقاطع المسترجعة فقط لا المستند كاملاً. قد تترتب رسوم/حصة على حسابك لدى Google. دون مفتاح يبقى المساعد المحلي الاسترجاعي موسوماً بوضوح، وهو ليس Gemini.",
@@ -1428,7 +1635,17 @@ internal fun AssistantPanel(
                             )
                             Switch(
                                 checked = geminiEnabled,
-                                onCheckedChange = { geminiEnabled = it }
+                                onCheckedChange = { want ->
+                                    if (want && !effectiveHasKey) {
+                                        settingsError = t(
+                                            "لا يمكن تفعيل Gemini دون مفتاح: أدخل مفتاحك أولاً ثم فعّل واحفظ.",
+                                            "Gemini cannot be enabled without a key: enter your key first, then enable and save."
+                                        )
+                                    } else {
+                                        geminiEnabled = want
+                                        settingsError = null
+                                    }
+                                }
                             )
                         }
                         OutlinedTextField(
@@ -1441,10 +1658,21 @@ internal fun AssistantPanel(
                         Spacer(Modifier.height(8.dp))
                         OutlinedTextField(
                             value = geminiKeyInput,
-                            onValueChange = { geminiKeyInput = it.take(200) },
+                            onValueChange = {
+                                geminiKeyInput = it.take(200)
+                                if (it.isNotBlank()) {
+                                    pendingKeyDelete = false
+                                    settingsError = null
+                                }
+                            },
                             label = {
                                 Text(
-                                    if (geminiSettings.hasKey) {
+                                    if (pendingKeyDelete) {
+                                        t(
+                                            "سيُحذف المفتاح المحفوظ عند الحفظ — أو أدخل مفتاحاً جديداً",
+                                            "Saved key will be deleted on Save — or enter a new key"
+                                        )
+                                    } else if (geminiSettings.hasKey) {
                                         t(
                                             "مفتاح Gemini (محفوظ — اتركه فارغاً للإبقاء عليه)",
                                             "Gemini key (saved — leave blank to keep it)"
@@ -1458,40 +1686,205 @@ internal fun AssistantPanel(
                             visualTransformation = PasswordVisualTransformation(),
                             modifier = Modifier.fillMaxWidth()
                         )
-                        if (geminiSettings.hasKey) {
+                        if (geminiSettings.hasKey && !pendingKeyDelete) {
                             TextButton(onClick = {
-                                geminiStore.clearKey()
-                                geminiSettings = geminiStore.settings()
-                                geminiEnabled = false
-                                geminiKeyInput = ""
+                                showDeleteKeyConfirm = true
                             }) {
-                                Text(t("حذف المفتاح المحفوظ", "Delete saved key"))
+                                Text(t("حذف المفتاح المحفوظ…", "Delete saved key…"))
                             }
+                        }
+                        if (pendingKeyDelete) {
+                            Text(
+                                t(
+                                    "سيُحذف المفتاح المحفوظ ويُعطَّل Gemini عند الضغط على «حفظ» فقط؛ «إلغاء» يبقيه.",
+                                    "The saved key will be deleted and Gemini disabled only when you press Save; Cancel keeps it."
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                            TextButton(onClick = { pendingKeyDelete = false }) {
+                                Text(t("التراجع عن الحذف", "Undo deletion"))
+                            }
+                        }
+                        if (settingsError != null) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                settingsError!!,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
                         }
                     }
                 }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    val saved = geminiStore.save(
-                        geminiEnabled, geminiModel,
-                        geminiKeyInput.ifBlank { null }
-                    )
-                    if (saved && geminiEnabled) {
-                        geminiStore.saveMode(AssistantMode.GEMINI_API)
+                    when {
+                        (geminiEnabled ||
+                            draftMode == AssistantMode.GEMINI_API) &&
+                            !effectiveHasKey -> {
+                            settingsError = t(
+                                "لا يمكن تفعيل Gemini أو اختياره محركاً دون مفتاح. أدخل مفتاحك أو اختر المحلي/Nano.",
+                                "Gemini cannot be enabled or chosen as the engine without a key. Enter your key or choose local/Nano."
+                            )
+                        }
+                        draftMode == AssistantMode.GEMINI_API &&
+                            !geminiEnabled -> {
+                            settingsError = t(
+                                "اخترت Gemini محركاً لكنه غير مفعّل: فعّل «Gemini بمفتاحي» أو اختر محركاً آخر.",
+                                "You chose Gemini as the engine but it is not enabled: enable it or choose another engine."
+                            )
+                        }
+                        else -> {
+                            val saved = geminiStore.save(
+                                geminiEnabled && effectiveHasKey,
+                                geminiModel,
+                                geminiKeyInput.ifBlank { null }
+                            )
+                            if (saved) {
+                                // Key deletion lands only after the
+                                // rest saved successfully.
+                                if (pendingKeyDelete &&
+                                    geminiKeyInput.isBlank()
+                                ) {
+                                    geminiStore.clearKey()
+                                }
+                                geminiStore.saveMode(draftMode)
+                                // Voice draft applies only now.
+                                voiceLanguage = draftVoiceLanguage
+                                voicePrefs.language = draftVoiceLanguage
+                                speechRate = draftSpeechRate
+                                voicePrefs.speechRate = draftSpeechRate
+                                autoRead = draftAutoRead
+                                voicePrefs.autoRead = draftAutoRead
+                                geminiSettings = geminiStore.settings()
+                                showSettings = false
+                            } else {
+                                geminiSettings = geminiStore.settings()
+                                settingsError = t(
+                                    "تعذّر حفظ مفتاح Gemini مشفّراً على هذا الجهاز؛ لم تُحفظ الإعدادات. أعد المحاولة.",
+                                    "The Gemini key could not be saved encrypted on this device; settings were not saved. Try again."
+                                )
+                            }
+                        }
                     }
-                    geminiSettings = geminiStore.settings()
-                    if (!saved) {
-                        voiceError = t(
-                            "تعذّر حفظ مفتاح Gemini مشفّراً على هذا الجهاز؛ لم يُحفظ شيء.",
-                            "The Gemini key could not be saved encrypted on this device; nothing was stored."
-                        )
-                    }
-                    showSettings = false
                 }) { Text(t("حفظ", "Save")) }
             },
             dismissButton = {
                 TextButton(onClick = { showSettings = false }) {
+                    Text(t("إلغاء", "Cancel"))
+                }
+            }
+        )
+        if (showDeleteKeyConfirm) {
+            AlertDialog(
+                onDismissRequest = { showDeleteKeyConfirm = false },
+                title = {
+                    Text(t("حذف مفتاح Gemini؟", "Delete the Gemini key?"))
+                },
+                text = {
+                    Text(
+                        t(
+                            "سيُحذف مفتاحك المحفوظ مشفّراً من هذا الجهاز ويُعطَّل Gemini بمفتاحك، وذلك عند الضغط على «حفظ» في الإعدادات. لا يمكن استرجاع المفتاح بعد حذفه؛ ستحتاج إدخاله من جديد. «إلغاء» هنا أو في الإعدادات يبقيه كما هو.",
+                            "Your encrypted saved key will be deleted from this device and Gemini-with-key disabled, when you press Save in settings. The key cannot be recovered after deletion; you would enter it again. Cancel here or in settings keeps it."
+                        )
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showDeleteKeyConfirm = false
+                        pendingKeyDelete = true
+                        geminiEnabled = false
+                        geminiKeyInput = ""
+                        if (draftMode == AssistantMode.GEMINI_API) {
+                            draftMode = AssistantMode.LOCAL
+                        }
+                    }) {
+                        Text(t("نعم، احذفه عند الحفظ", "Yes, delete on Save"))
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showDeleteKeyConfirm = false }) {
+                        Text(t("إلغاء", "Cancel"))
+                    }
+                }
+            )
+        }
+    }
+
+    if (showNanoDownloadConfirm) {
+        AlertDialog(
+            onDismissRequest = { showNanoDownloadConfirm = false },
+            title = {
+                Text(
+                    t(
+                        "تنزيل نموذج Gemini Nano؟",
+                        "Download the Gemini Nano model?"
+                    )
+                )
+            },
+            text = {
+                Text(
+                    t(
+                        "سيُنزّل AICore (خدمة نظام Google) نموذج Gemini Nano إلى جهازك. الحجم الدقيق لا تعلنه الواجهة قبل البدء — سيظهر بالميغابايت فور بدء التنزيل مع التقدم — لكنه نموذج لغوي على الجهاز فتوقّع حجماً كبيراً وتخزيناً دائماً على الجهاز.\n\n" +
+                            "الشبكة: يُفضَّل Wi-Fi غير محدود والشحن؛ على بيانات الهاتف قد يستهلك من باقتك. لا يُرسل مستندك في هذا التنزيل.\n\n" +
+                            "يمكنك طلب الإلغاء أثناء التنزيل، لكن لا توجد واجهة إلغاء مضمونة: قد يكمل AICore التنزيل في الخلفية رغم الإلغاء.\n\n" +
+                            "التنزيل وحده لا يغيّر محرك الإجابة: يبقى المحلي هو الافتراضي حتى تختار Nano في الإعدادات وتحفظ. العربية في Nano تجريبية.",
+                        "AICore (Google's system service) will download the Gemini Nano model to your device. The API does not announce the exact size before starting — it will show in megabytes with progress once downloading begins — but it is an on-device language model, so expect a large download and permanent on-device storage.\n\n" +
+                            "Network: unmetered Wi-Fi and charging are recommended; on mobile data it may consume your allowance. Your document is not sent in this download.\n\n" +
+                            "You can request cancellation during the download, but there is no guaranteed cancel API: AICore may finish it in the background despite cancellation.\n\n" +
+                            "Downloading alone does not change the answer engine: local stays the default until you choose Nano in settings and save. Arabic in Nano is experimental."
+                    )
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showNanoDownloadConfirm = false
+                    nanoNote = null
+                    nanoProgress = null
+                    nanoDownloading = true
+                    nanoStatus = NanoStatus.DOWNLOADING
+                    nanoDownloadJob[0] = scope.launch {
+                        try {
+                            val result = AssistantNano.download { progress ->
+                                nanoProgress = progress
+                            }
+                            nanoStatus = result
+                            nanoNote = when (result) {
+                                NanoStatus.AVAILABLE -> t(
+                                    "اكتمل تنزيل نموذج Nano. اختره محركاً في الإعدادات واحفظ إن أردت استخدامه؛ الافتراضي يبقى المحلي.",
+                                    "Nano model download complete. Choose it as the engine in settings and save to use it; local remains the default."
+                                )
+                                NanoStatus.DOWNLOADING -> t(
+                                    "ما زال AICore ينزّل النموذج في الخلفية.",
+                                    "AICore is still downloading the model in the background."
+                                )
+                                else -> t(
+                                    "لم يكتمل تنزيل نموذج Nano. تحقق من الشبكة والمساحة ثم أعد المحاولة، أو ابقَ على المحلي.",
+                                    "The Nano model download did not complete. Check network and storage and retry, or stay on local."
+                                )
+                            }
+                        } catch (e: CancellationException) {
+                            nanoStatus = withContext(NonCancellable) {
+                                AssistantNano.status()
+                            }
+                            nanoNote = t(
+                                "طلبت إلغاء التنزيل وتوقفنا عن متابعته؛ قد يكمله AICore في الخلفية رغم ذلك. تحقق من حالته هنا لاحقاً.",
+                                "You requested cancellation and we stopped tracking it; AICore may still finish it in the background. Check its status here later."
+                            )
+                            throw e
+                        } finally {
+                            nanoDownloading = false
+                            nanoProgress = null
+                            nanoDownloadJob[0] = null
+                        }
+                    }
+                }) {
+                    Text(t("ابدأ التنزيل", "Start download"))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showNanoDownloadConfirm = false }) {
                     Text(t("إلغاء", "Cancel"))
                 }
             }
@@ -1560,11 +1953,13 @@ internal fun AssistantPanel(
             text = {
                 Text(
                     t(
-                        "ثلاثة محركات موسومة: Gemini Nano على الجهاز إن توفر (افتراضي، عربيته تجريبية)، أو Gemini بمفتاحك بموافقتك، أو مساعد استرجاعي محلي ليس Gemini: ينظّف نص PDF العربي ويرتّبه، ويبحث (BM25 مع تجذيع عربي خفيف)، ويجيب بجمل كاملة متماسكة مع أرقام الصفحات، ويقول صراحة إن لم توجد إجابة.\n\n" +
-                            "لذكاء توليدي حقيقي مثل Gemini: فعّله من الإعدادات بمفتاحك أنت؛ يُحفظ مشفّراً على جهازك، ولا تُرسل إلا المقاطع المسترجعة بعد موافقتك قبل كل سؤال. نموذج محلي مضمّن غير موجود: أصغر نموذج عربي مقبول يقارب 1.2GB ويحتاج ذاكرة 6GB+، وGemini Nano على الجهاز متاح لأجهزة مدعومة محددة فقط. الصوت فصحى/مصرية عبر محرك جهازك، ودقته تعتمد على المحرك وحزم اللغة.\n\n" +
+                        "ثلاثة محركات موسومة: مساعد استرجاعي محلي ليس Gemini (هو الافتراضي حتى تختار غيره وتحفظ)، أو Gemini Nano على الجهاز إن اخترته وتوفر (عربيته تجريبية)، أو Gemini بمفتاحك بموافقتك: ينظّف نص PDF العربي ويرتّبه، ويبحث (BM25 مع تجذيع عربي خفيف)، ويجيب بجمل كاملة متماسكة مع أرقام الصفحات، ويقول صراحة إن لم توجد إجابة.\n\n" +
+                            "لذكاء توليدي حقيقي مثل Gemini: فعّله من الإعدادات بمفتاحك أنت؛ يُحفظ مشفّراً على جهازك، ولا تُرسل إلا المقاطع المسترجعة بعد موافقتك قبل كل سؤال. نموذج محلي مضمّن غير موجود: أصغر نموذج عربي مقبول يقارب 1.2GB ويحتاج ذاكرة 6GB+، وGemini Nano على الجهاز متاح لأجهزة مدعومة محددة فقط. الصوت عبر محرك جهازك، ودقته تعتمد على المحرك وحزم اللغة.\n\n" +
+                            "الصوت: التعرف يطلب اللهجة من محرك الجهاز دون ضمان لها، والنطق بالمصرية فقط بصوت ar-EG مؤكد وإلا يُعلن البديل العام.\n\n" +
                             "المحادثة تُحفظ على الجهاز لكل مستند على حدة (حتى 200 رسالة للمستند، و50 مستنداً إجمالاً؛ عند بلوغ الحد تُحذف محادثات الأقدم ويُعلن ذلك)، ويمكن مسحها من زر المسح بالأعلى. محادثة المستند المحمي بكلمة مرور لا تُحفظ أصلاً.",
-                        "Three labelled engines: Gemini Nano on-device if available (default, Arabic experimental), Gemini with your key and consent, or a local retrieval assistant that is not Gemini: it cleans and reorders Arabic PDF text, searches (BM25 with light Arabic stemming), answers in coherent full sentences with page numbers, and says plainly when there is no answer.\n\n" +
-                            "For real generative intelligence like Gemini: enable it in settings with your own key; it is stored encrypted on your device, and only retrieved passages are sent after your consent before each question. No embedded local model: the smallest acceptable Arabic model is ~1.2GB and needs 6GB+ RAM, and on-device Gemini Nano exists only on specific supported devices. Voice is fusha/Egyptian via your device engine; its accuracy depends on that engine and its language packs.\n\n" +
+                        "Three labelled engines: a local retrieval assistant that is not Gemini (the default until you choose and save another), Gemini Nano on-device if you choose it and it is available (Arabic experimental), or Gemini with your key and consent: it cleans and reorders Arabic PDF text, searches (BM25 with light Arabic stemming), answers in coherent full sentences with page numbers, and says plainly when there is no answer.\n\n" +
+                            "For real generative intelligence like Gemini: enable it in settings with your own key; it is stored encrypted on your device, and only retrieved passages are sent after your consent before each question. No embedded local model: the smallest acceptable Arabic model is ~1.2GB and needs 6GB+ RAM, and on-device Gemini Nano exists only on specific supported devices. Voice runs via your device engine; its accuracy depends on that engine and its language packs.\n\n" +
+                            "Voice: recognition requests the dialect from the device engine without guaranteeing it; speech is Egyptian only with a confirmed ar-EG voice, otherwise the general fallback is announced.\n\n" +
                             "The chat is stored on-device per document (up to 200 messages per document, 50 documents total; at the limit the oldest chats are deleted and that is announced) and can be cleared with the clear button above. A password-protected document\u0027s chat is never saved."
                     )
                 )

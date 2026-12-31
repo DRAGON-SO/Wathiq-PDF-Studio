@@ -10,7 +10,13 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import java.util.Locale
 
-/** Saved voice language: fusha, Egyptian dialect, or English. */
+/**
+ * Saved voice language. For speech *recognition* this is only the
+ * locale requested from the device engine (ar-EG included): the
+ * platform gives no proof the engine actually recognised Egyptian
+ * dialect, and the UI must never claim it did. For *synthesis* the
+ * exact country voice is verified (see [AssistantSpeechOutput]).
+ */
 internal enum class AssistantVoiceLanguage(val tag: String) {
     FUSHA("ar-SA"),
     EGYPTIAN("ar-EG"),
@@ -52,6 +58,12 @@ internal class AssistantVoicePrefs(context: Context) {
  * back as editable text; nothing is sent automatically. Availability
  * and dialect accuracy depend on the device engine — callers must say
  * so plainly instead of promising recognition quality.
+ *
+ * Race safety: every session carries a generation; callbacks from a
+ * superseded/cancelled recognizer are ignored, so a stale result can
+ * never overwrite a newer draft or flip the listening state.
+ * [finish] is graceful (stopListening: the final result is still
+ * delivered); [stop] is a hard cancel for send/dispose.
  */
 internal class AssistantSpeechInput(
     private val context: Context,
@@ -63,6 +75,11 @@ internal class AssistantSpeechInput(
 ) {
     private var retriedGenericArabic = false
     private var recognizer: SpeechRecognizer? = null
+    private var generation = 0
+    private var finishingGeneration = -1
+    private val handler = android.os.Handler(
+        android.os.Looper.getMainLooper()
+    )
 
     val isAvailable: Boolean
         get() = SpeechRecognizer.isRecognitionAvailable(context)
@@ -70,6 +87,18 @@ internal class AssistantSpeechInput(
     fun start(language: AssistantVoiceLanguage, arabicUi: Boolean) {
         retriedGenericArabic = false
         startInternal(language, arabicUi)
+    }
+
+    private fun isCurrent(gen: Int, speech: SpeechRecognizer): Boolean =
+        gen == generation && recognizer === speech
+
+    private fun destroyRecognizer(speech: SpeechRecognizer?) {
+        try {
+            speech?.destroy()
+        } catch (e: Exception) {
+            // Already gone.
+        }
+        if (recognizer === speech) recognizer = null
     }
 
     private fun startInternal(
@@ -86,19 +115,58 @@ internal class AssistantSpeechInput(
             )
             return
         }
-        stop()
+        // Supersede any previous session: its callbacks go stale.
+        generation++
+        finishingGeneration = -1
+        val previous = recognizer
+        recognizer = null
+        try {
+            previous?.cancel()
+        } catch (e: Exception) {
+            // Already gone.
+        }
+        destroyRecognizer(previous)
+        val gen = generation
         val speech = SpeechRecognizer.createSpeechRecognizer(context)
         recognizer = speech
         speech.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) =
-                onListeningChanged(true)
+            override fun onReadyForSpeech(params: Bundle?) {
+                if (isCurrent(gen, speech)) onListeningChanged(true)
+            }
 
             override fun onBeginningOfSpeech() = Unit
             override fun onRmsChanged(rmsdB: Float) = Unit
             override fun onBufferReceived(buffer: ByteArray?) = Unit
-            override fun onEndOfSpeech() = onListeningChanged(false)
+
+            // Speech ended but the final result is still coming:
+            // stay "listening" until results/error, so the UI does
+            // not invite a new session that races this result.
+            override fun onEndOfSpeech() = Unit
 
             override fun onError(error: Int) {
+                if (!isCurrent(gen, speech)) return
+                // Language retry starts a fresh generation; every
+                // other error ends this session.
+                val retry = (error ==
+                    SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED ||
+                    error ==
+                    SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE) &&
+                    language == AssistantVoiceLanguage.EGYPTIAN &&
+                    !retriedGenericArabic &&
+                    finishingGeneration != gen
+                if (retry) {
+                    retriedGenericArabic = true
+                    onNote(
+                        if (arabicUi) {
+                            "تنبيه: رفض محرك جهازك طلب ar-EG، فأعيد الاستماع بالعربية العامة. التعرف لا يثبت اللهجة أصلاً."
+                        } else {
+                            "Note: your device engine rejected the ar-EG request; listening again in general Arabic. Recognition never proves the dialect."
+                        }
+                    )
+                    startInternal(AssistantVoiceLanguage.FUSHA, arabicUi)
+                    return
+                }
+                destroyRecognizer(speech)
                 onListeningChanged(false)
                 onError(
                     when (error) {
@@ -109,36 +177,20 @@ internal class AssistantSpeechInput(
                                 "Microphone permission is required."
                             }
                         SpeechRecognizer.ERROR_NO_MATCH,
-                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT ->
+                        SpeechRecognizer.ERROR_SPEECH_TIMEOUT,
+                        SpeechRecognizer.ERROR_CLIENT ->
                             if (arabicUi) {
                                 "لم أفهم الكلام. قرّب الميكروفون وأعد المحاولة، أو اكتب السؤال."
                             } else {
                                 "I could not understand that. Try again closer to the microphone, or type."
                             }
                         SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED,
-                        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> {
-                            if (language == AssistantVoiceLanguage.EGYPTIAN &&
-                                !retriedGenericArabic
-                            ) {
-                                retriedGenericArabic = true
-                                onNote(
-                                    if (arabicUi) {
-                                        "تنبيه: المصرية ar-EG غير متاحة في محرك جهازك، فأعيد الاستماع بالعربية العامة."
-                                    } else {
-                                        "Note: Egyptian ar-EG is unavailable in your device engine; listening again in general Arabic."
-                                    }
-                                )
-                                startInternal(
-                                    AssistantVoiceLanguage.FUSHA, arabicUi
-                                )
-                                return
-                            }
+                        SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE ->
                             if (arabicUi) {
                                 "هذه اللغة/اللهجة غير متاحة في محرك جهازك. جرّب الفصحى أو نزّل حزمة اللغة من إعدادات التعرف على الكلام."
                             } else {
                                 "This language/dialect is unavailable in your device engine. Try fusha or download the language pack."
                             }
-                        }
                         else ->
                             if (arabicUi) {
                                 "تعذّر التعرف على الكلام على هذا الجهاز. يمكنك الكتابة بدلاً من ذلك."
@@ -150,6 +202,8 @@ internal class AssistantSpeechInput(
             }
 
             override fun onResults(results: Bundle?) {
+                if (!isCurrent(gen, speech)) return
+                destroyRecognizer(speech)
                 onListeningChanged(false)
                 val text = results
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
@@ -161,6 +215,11 @@ internal class AssistantSpeechInput(
             }
 
             override fun onPartialResults(partialResults: Bundle?) {
+                if (!isCurrent(gen, speech) ||
+                    finishingGeneration == gen
+                ) {
+                    return
+                }
                 val text = partialResults
                     ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     ?.firstOrNull().orEmpty()
@@ -185,32 +244,84 @@ internal class AssistantSpeechInput(
         }
         try {
             speech.startListening(intent)
+            onListeningChanged(true)
         } catch (e: Exception) {
-            onListeningChanged(false)
-            onError(
-                if (arabicUi) "تعذّر بدء التعرف على الكلام."
-                else "Could not start speech recognition."
-            )
+            if (isCurrent(gen, speech)) {
+                destroyRecognizer(speech)
+                onListeningChanged(false)
+                onError(
+                    if (arabicUi) "تعذّر بدء التعرف على الكلام."
+                    else "Could not start speech recognition."
+                )
+            }
         }
     }
 
-    fun stop() {
+    /**
+     * Graceful finish: stop capturing but still deliver the final
+     * result. If the engine never answers, a watchdog ends the
+     * session instead of leaving the UI listening forever.
+     */
+    fun finish(arabicUi: Boolean) {
+        val speech = recognizer ?: return
+        val gen = generation
+        if (finishingGeneration == gen) return
+        finishingGeneration = gen
         try {
-            recognizer?.cancel()
-            recognizer?.destroy()
+            speech.stopListening()
+        } catch (e: Exception) {
+            stop()
+            return
+        }
+        handler.postDelayed({
+            if (gen == generation && recognizer === speech) {
+                generation++
+                finishingGeneration = -1
+                destroyRecognizer(speech)
+                onListeningChanged(false)
+                onError(
+                    if (arabicUi) {
+                        "تأخر محرك التعرف في إنهاء الاستماع، فأوقفته. أعد المحاولة أو اكتب السؤال."
+                    } else {
+                        "The recognition engine did not finish in time, so I stopped it. Try again or type."
+                    }
+                )
+            }
+        }, FINISH_TIMEOUT_MS)
+    }
+
+    /** Hard cancel: no result is delivered after this. */
+    fun stop() {
+        generation++
+        finishingGeneration = -1
+        val speech = recognizer
+        recognizer = null
+        try {
+            speech?.cancel()
         } catch (e: Exception) {
             // Already gone.
         }
-        recognizer = null
+        destroyRecognizer(speech)
         onListeningChanged(false)
+    }
+
+    private companion object {
+        const val FINISH_TIMEOUT_MS = 6_000L
     }
 }
 
 /**
- * Text-to-speech with locale fallback reporting: ar-EG is requested
- * for Egyptian; if the engine lacks it, plain Arabic is used and
- * [localeFallback] tells the UI to disclose that. Pause stops at the
- * current sentence and resume continues from there.
+ * Text-to-speech with locale fallback reporting. A country voice
+ * (ar-EG Egyptian, ar-SA fusha, en-US) counts as present ONLY when
+ * setLanguage returns LANG_COUNTRY_AVAILABLE or better
+ * (LANG_COUNTRY_VAR_AVAILABLE): LANG_AVAILABLE means the language
+ * exists in some other country variant, which must never be sold as
+ * Egyptian — plain Arabic is used instead and [localeFallback]
+ * tells the UI to announce that. Pause stops at the current
+ * sentence and resume continues from there. Every speak/pause/
+ * resume/stop bumps a generation embedded in the utterance id, so
+ * a late onDone/onError from a stopped utterance can never advance
+ * or kill the resumed one.
  */
 internal class AssistantSpeechOutput(
     context: Context,
@@ -241,28 +352,39 @@ internal class AssistantSpeechOutput(
         }
         tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) = Unit
+
             override fun onDone(utteranceId: String?) {
-                if (isPaused || !isSpeaking) return
-                if (utteranceId != "wathiq-$generation-$nextIndex") return
+                if (!isCurrentUtterance(utteranceId)) return
                 nextIndex++
                 speakNext()
             }
 
             @Deprecated("Deprecated in Java")
-            override fun onError(utteranceId: String?) {
-                if (isPaused) return
-                isSpeaking = false
-                isPaused = false
-                onStateChanged()
-            }
+            override fun onError(utteranceId: String?) =
+                handleUtteranceError(utteranceId)
 
-            override fun onError(utteranceId: String?, errorCode: Int) {
-                if (isPaused) return
-                isSpeaking = false
-                isPaused = false
-                onStateChanged()
-            }
+            override fun onError(utteranceId: String?, errorCode: Int) =
+                handleUtteranceError(utteranceId)
         })
+    }
+
+    private fun currentUtteranceId(): String =
+        "wathiq-$generation-$nextIndex"
+
+    /** Only the live utterance of the live generation counts. */
+    private fun isCurrentUtterance(utteranceId: String?): Boolean =
+        isSpeaking && !isPaused &&
+            utteranceId == currentUtteranceId()
+
+    private fun handleUtteranceError(utteranceId: String?) {
+        // A stale error (paused/stopped/superseded utterance) must
+        // not kill the current playback.
+        if (!isCurrentUtterance(utteranceId)) return
+        generation++
+        isSpeaking = false
+        isPaused = false
+        unavailable = true
+        onStateChanged()
     }
 
     fun speak(
@@ -279,6 +401,9 @@ internal class AssistantSpeechOutput(
         this.language = language
         this.rate = rate
         generation++
+        isSpeaking = false
+        isPaused = false
+        engine.stop()
         when (applyLocale(engine, language)) {
             LocaleResult.EXACT -> localeFallback = false
             LocaleResult.GENERIC -> localeFallback = true
@@ -305,7 +430,7 @@ internal class AssistantSpeechOutput(
         language: AssistantVoiceLanguage
     ): LocaleResult {
         val wanted = Locale.forLanguageTag(language.tag)
-        if (engine.setLanguage(wanted) >= TextToSpeech.LANG_AVAILABLE) {
+        if (isExactCountryVoice(engine.setLanguage(wanted))) {
             return LocaleResult.EXACT
         }
         val fallback = Locale(wanted.language)
@@ -329,16 +454,26 @@ internal class AssistantSpeechOutput(
         isSpeaking = true
         isPaused = false
         onStateChanged()
-        engine.speak(
+        val result = engine.speak(
             sentences[nextIndex],
             TextToSpeech.QUEUE_FLUSH,
             null,
-            "wathiq-$generation-$nextIndex"
+            currentUtteranceId()
         )
+        if (result == TextToSpeech.ERROR) {
+            generation++
+            isSpeaking = false
+            isPaused = false
+            unavailable = true
+            onStateChanged()
+        }
     }
 
     fun pause() {
         if (!isSpeaking) return
+        // Invalidate the in-flight utterance first: its late
+        // onDone/onError (from stop()) is then stale by id.
+        generation++
         isPaused = true
         isSpeaking = false
         tts?.stop()
@@ -348,7 +483,21 @@ internal class AssistantSpeechOutput(
     fun resume() {
         if (!isPaused) return
         val engine = tts ?: return
-        applyLocale(engine, language)
+        // Fresh generation/id for the resumed sentence, distinct
+        // from the paused utterance's id.
+        generation++
+        when (applyLocale(engine, language)) {
+            LocaleResult.EXACT -> localeFallback = false
+            LocaleResult.GENERIC -> localeFallback = true
+            LocaleResult.UNAVAILABLE -> {
+                isPaused = false
+                isSpeaking = false
+                unavailable = true
+                onStateChanged()
+                return
+            }
+        }
+        unavailable = false
         engine.setSpeechRate(rate)
         speakNext()
     }
@@ -363,16 +512,28 @@ internal class AssistantSpeechOutput(
     }
 
     fun shutdown() {
+        generation++
+        isSpeaking = false
+        isPaused = false
         tts?.stop()
         tts?.shutdown()
         tts = null
     }
 }
 
-/** Strip citation markers/bullets and chunk into speakable sentences. */
+/**
+ * True only for an exact country voice. LANG_AVAILABLE (0) is a
+ * different country variant of the language — not Egyptian ar-EG.
+ */
+internal fun isExactCountryVoice(setLanguageResult: Int): Boolean =
+    setLanguageResult >= TextToSpeech.LANG_COUNTRY_AVAILABLE
+
+/** Strip citation markers/Markdown and chunk into speakable sentences. */
 internal fun splitForSpeech(text: String): List<String> {
-    val cleaned = text
-        .replace(Regex("\\[(صفحة|p\\.)\\s*\\d+]"), " ")
+    val cleaned = cleanModelMarkdown(text)
+        .replace(
+            Regex("\\[(صفحة|p\\.)\\s*[0-9٠-٩۰-۹]+]"), " "
+        )
         .replace("•", " ")
         .replace(Regex("\\s+"), " ")
         .trim()

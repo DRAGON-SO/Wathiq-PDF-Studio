@@ -167,6 +167,35 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/**
+ * One-shot guard for auto-launching the document picker from the
+ * Home "Wathiq AI" card, keyed by a saveable per-entry token.
+ *
+ * The launched-set lives only in process memory on purpose:
+ * rotation/config change keeps the process, so the token stays
+ * marked and the picker is not relaunched over itself; process
+ * death clears the set while the token and the pending assistant
+ * intent are restored from saved state, so the picker launches
+ * again instead of leaving a dead blank reader. A plain
+ * rememberSaveable boolean cannot tell those two apart.
+ */
+internal class AssistantPickerLaunchGuard {
+    private val launchedTokens = mutableSetOf<String>()
+
+    /** True the first time per process for [token]. */
+    @Synchronized
+    fun tryMarkLaunched(token: String): Boolean =
+        launchedTokens.add(token)
+
+    @Synchronized
+    fun clear(token: String) {
+        launchedTokens.remove(token)
+    }
+}
+
+/** Process-lifetime guard; empty again after process death. */
+internal val assistantPickerLaunchGuard = AssistantPickerLaunchGuard()
+
 private const val MAX_RENDER_WIDTH_PX = 2048
 private const val MAX_RENDER_HEIGHT_PX = 4096
 private val ZOOM_STEPS = listOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 2f, 2.5f, 3f, 4f)
@@ -1164,21 +1193,34 @@ fun ReaderScreen(
 
     // Entry from the Home "Wathiq AI" card: choose the PDF first, then
     // the one-shot assistant intent opens the panel over the loaded
-    // document and is consumed. Saveable so rotation while the picker
-    // is up cannot relaunch it.
-    var assistantPickerLaunched by rememberSaveable { mutableStateOf(false) }
+    // document and is consumed. The per-entry token is saveable but
+    // the launched-mark is process-only (see AssistantPickerLaunch-
+    // Guard): rotation while the picker is up cannot relaunch it,
+    // yet after process death with the intent still pending the
+    // picker launches again rather than stranding a blank reader.
+    // isOpening/session checks keep a restored picker result (which
+    // starts opening the chosen document) from racing a relaunch.
+    val assistantPickerToken by rememberSaveable {
+        mutableStateOf(java.util.UUID.randomUUID().toString())
+    }
     LaunchedEffect(assistantPending, session, pageCount) {
         if (assistantPending && session != null && pageCount > 0) {
             assistantPending = false
             assistantOpen = true
         }
+        if (!assistantPending) {
+            assistantPickerLaunchGuard.clear(assistantPickerToken)
+        }
     }
-    LaunchedEffect(assistantPending, initialDocumentUri) {
+    LaunchedEffect(
+        assistantPending, initialDocumentUri, session, isOpening
+    ) {
         if (assistantPending &&
             initialDocumentUri.isNullOrBlank() &&
-            !assistantPickerLaunched
+            session == null && !isOpening &&
+            assistantPickerLaunchGuard
+                .tryMarkLaunched(assistantPickerToken)
         ) {
-            assistantPickerLaunched = true
             openDocumentLauncher.launch(arrayOf("application/pdf"))
         }
     }
