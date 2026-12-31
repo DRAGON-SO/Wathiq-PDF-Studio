@@ -41,6 +41,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.Bookmarks
 import androidx.compose.material.icons.filled.Brightness6
@@ -572,8 +573,14 @@ fun ReaderScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var pendingPasswordUri by remember { mutableStateOf<Uri?>(null) }
     var passwordWasWrong by remember { mutableStateOf(false) }
+    // True when the open document needed a password: Wathiq AI must
+    // not cache its text or persist its chat beyond this session.
+    var documentPasswordProtected by remember { mutableStateOf(false) }
     var showGoToPageDialog by remember(session) { mutableStateOf(false) }
     var searchOpen by remember(session) { mutableStateOf(false) }
+    // Wathiq AI panel: an overlay inside the reader (never a separate
+    // destination) so the PDFium session/password state survives it.
+    var assistantOpen by remember(session) { mutableStateOf(false) }
     var overflowMenuOpen by remember(session) { mutableStateOf(false) }
     var searchQuery by remember(session) { mutableStateOf("") }
     var searchHits by remember(session) { mutableStateOf<List<ReaderSearchHit>>(emptyList()) }
@@ -1082,6 +1089,7 @@ fun ReaderScreen(
                         desiredPages = emptySet()
                         pendingPasswordUri = null
                         passwordWasWrong = false
+                        documentPasswordProtected = password != null
                     }
                     is PdfiumOpenResult.Failure -> {
                         if (generation != openGeneration[0]) return@launch
@@ -2094,6 +2102,18 @@ fun ReaderScreen(
                                     !isOpening && !bookmarkBusy,
                                 active = currentPageBookmarked,
                                 selected = currentPageBookmarked
+                            )
+                            ReaderChromeButton(
+                                icon = Icons.Filled.AutoAwesome,
+                                description = if (isArabic) {
+                                    "وثيق AI — مساعد المستند"
+                                } else {
+                                    "Wathiq AI — document assistant"
+                                },
+                                onClick = { assistantOpen = true },
+                                enabled = session != null && pageCount > 0 && !isOpening,
+                                active = assistantOpen,
+                                selected = assistantOpen
                             )
                             ReaderChromeButton(
                                 icon = Icons.Filled.Search,
@@ -3564,6 +3584,26 @@ fun ReaderScreen(
                 }) {
                     Text(strings.ok)
                 }
+            }
+        )
+    }
+
+    // Wathiq AI panel overlays the reader; closing it returns to the
+    // exact reading position, and citation chips jump to their page.
+    val assistantSession = session
+    if (assistantOpen && assistantSession != null && pageCount > 0) {
+        AssistantPanel(
+            session = assistantSession,
+            documentKey = documentKey,
+            documentName = documentName,
+            pageCount = pageCount,
+            currentPage = pendingTargetPage ?: currentPage,
+            isArabic = isArabic,
+            isPasswordProtected = documentPasswordProtected,
+            onClose = { assistantOpen = false },
+            onJumpToPage = { page ->
+                assistantOpen = false
+                navigateToPage(page)
             }
         )
     }

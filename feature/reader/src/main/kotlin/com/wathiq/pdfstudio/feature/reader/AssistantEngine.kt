@@ -1,0 +1,1462 @@
+package com.wathiq.pdfstudio.feature.reader
+
+import java.text.Normalizer
+import kotlin.math.ln
+import kotlin.math.max
+
+/**
+ * Wathiq AI — on-device document assistant core (pure Kotlin, unit-tested).
+ *
+ * HONESTY CONTRACT: this is a *retrieval / extractive* assistant, not a
+ * generative language model. Every answer is composed only from passages
+ * retrieved from the open document (PDFium text layer, or OCR for scanned
+ * pages) and carries page citations. When retrieval finds nothing above
+ * the relevance threshold the assistant says so explicitly instead of
+ * inventing an answer. Nothing here touches the network, keys, or Room.
+ *
+ * A generative model can be plugged in later behind [AssistantProvider]:
+ * either an optional on-device model download or an optional external
+ * provider. Both are disabled by default; an external provider may only
+ * ever receive text after explicit per-send user consent (see
+ * docs/WATHIQ_AI.md for the size/RAM/battery evaluation that led here).
+ */
+
+/** FAILED = extraction error (never report it as a scanned page). */
+enum class AssistantPageSource { TEXT_LAYER, OCR, EMPTY, FAILED }
+
+data class AssistantPageText(
+    val pageIndex: Int,
+    val text: String,
+    val source: AssistantPageSource
+)
+
+data class AssistantCitation(val pageIndex: Int, val passage: String)
+
+data class AssistantAnswer(
+    val text: String,
+    val citations: List<AssistantCitation> = emptyList(),
+    /** True when the document contains no answer we can ground. */
+    val noAnswer: Boolean = false
+)
+
+/** Pluggable answering backend. The shipped one is fully on-device. */
+interface AssistantProvider {
+    val id: String
+    /** True only if this provider would send document text off-device. */
+    val sendsDataOffDevice: Boolean
+    fun answer(index: DocumentIndex, request: String, arabic: Boolean): AssistantAnswer
+}
+
+/**
+ * Future optional external provider slot. Deliberately inert: no endpoint,
+ * no key storage, no network code. Enabling it in a later release must
+ * require explicit user consent before any text leaves the device.
+ */
+data class ExternalProviderConfig(
+    val enabled: Boolean = false,
+    val requiresExplicitConsentPerSend: Boolean = true
+)
+
+class LocalRetrievalProvider : AssistantProvider {
+    override val id: String = "local-retrieval"
+    override val sendsDataOffDevice: Boolean = false
+    override fun answer(
+        index: DocumentIndex,
+        request: String,
+        arabic: Boolean
+    ): AssistantAnswer = AssistantEngine.respond(index, request, arabic)
+}
+
+// ---------------------------------------------------------------------
+// Text normalisation / tokenisation (Arabic + English)
+// ---------------------------------------------------------------------
+
+internal fun normalizeForSearch(raw: String): String {
+    var s = Normalizer.normalize(raw, Normalizer.Form.NFKC).lowercase()
+    val out = StringBuilder(s.length)
+    for (ch in s) {
+        when {
+            // Arabic diacritics + tatweel
+            ch in 'ً'..'ٟ' || ch == 'ٰ' || ch == 'ـ' -> Unit
+            ch == 'إ' || ch == 'أ' || ch == 'آ' || ch == 'ٱ' -> out.append('ا')
+            ch == 'ى' -> out.append('ي')
+            ch == 'ؤ' -> out.append('و')
+            ch == 'ئ' -> out.append('ي')
+            ch == 'ة' -> out.append('ه')
+            ch in '٠'..'٩' -> out.append('0' + (ch - '٠'))
+            ch in '۰'..'۹' -> out.append('0' + (ch - '۰'))
+            else -> out.append(ch)
+        }
+    }
+    s = out.toString()
+    return s
+}
+
+private val TOKEN_REGEX = Regex("[\\p{L}\\p{N}]+(?:[.,][\\p{N}]+)?")
+
+internal fun tokenize(raw: String): List<String> =
+    TOKEN_REGEX.findAll(normalizeForSearch(raw)).map { it.value }.toList()
+
+private val STOP_WORDS = setOf(
+    // Arabic (normalised forms)
+    "في", "من", "الي", "على", "عن", "ان", "ما", "لا", "لم", "لن", "هو", "هي",
+    "كان", "كانت", "يكون", "هذا", "هذه", "ذلك", "تلك", "التي", "الذي", "مع",
+    "بعد", "قبل", "عند", "لدى", "بين", "غير", "كل", "اي", "أي", "قد", "لقد",
+    "تم", "يتم", "كون", "ذو", "ذات", "نحو", "لدى", "لدي", "عليه", "عليها",
+    "فيه", "فيها", "منه", "منها", "به", "بها", "له", "لها", "كما", "اذا",
+    "لو", "كي", "حتى", "ثم", "او", "أو", "ام", "بل", "لكن", "لاكن", "هل",
+    "ماذا", "متى", "اين", "كيف", "لماذا", "منذ", "خلال", "ضمن", "وفق",
+    "حول", "ضد", "دون", "لدى", "عبر", "لدى", "لدى",
+    // English
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with",
+    "is", "are", "was", "were", "be", "been", "being", "what", "when",
+    "where", "which", "who", "whom", "how", "why", "this", "that", "these",
+    "those", "it", "its", "as", "at", "by", "from", "into", "about",
+    "between", "through", "during", "before", "after", "above", "below",
+    "do", "does", "did", "can", "could", "should", "would", "will",
+    "please", "explain", "summarize", "summary", "tell", "me", "give"
+)
+
+internal fun contentTokens(raw: String): List<String> =
+    tokenize(raw).filter { it.length > 1 && it !in STOP_WORDS }
+
+// ---------------------------------------------------------------------
+// Document index: sentence passages + BM25
+// ---------------------------------------------------------------------
+
+data class Passage(val pageIndex: Int, val text: String, val order: Int)
+
+class DocumentIndex(
+    val pages: List<AssistantPageText>,
+    /** Real document page count; > pages.size while indexing is partial. */
+    val totalPageCount: Int =
+        (pages.maxOfOrNull { it.pageIndex } ?: -1) + 1
+) {
+    /** Pages actually present in this (possibly partial) index. */
+    val indexedPageIndices: Set<Int> = pages.map { it.pageIndex }.toSet()
+    val indexedPageCount: Int get() = indexedPageIndices.size
+    val isComplete: Boolean get() = indexedPageCount >= totalPageCount
+    val passages: List<Passage>
+    private val passageTokens: List<List<String>>
+    private val passageTermFreq: List<Map<String, Int>>
+    private val passageTermSets: List<Set<String>>
+    /** Inverted index: term -> positions of passages containing it. */
+    private val postings: Map<String, List<Int>>
+    private val docFreq: Map<String, Int>
+    private val avgLen: Double
+    /** Normalised term -> most frequent surface form as written. */
+    private val surfaceForms: Map<String, String>
+
+    fun surfaceForm(normalizedTerm: String): String =
+        surfaceForms[normalizedTerm] ?: normalizedTerm
+
+    /** Precomputed content-term set of a passage (no re-tokenising). */
+    fun termSetOf(passage: Passage): Set<String> =
+        passageTermSets.getOrElse(passage.order) { emptySet() }
+
+    fun tokensOf(passage: Passage): List<String> =
+        passageTokens.getOrElse(passage.order) { emptyList() }
+
+    val hasText: Boolean get() = passages.isNotEmpty()
+    val ocrPageCount: Int get() = pages.count { it.source == AssistantPageSource.OCR }
+    val textPageCount: Int get() = pages.count { it.source == AssistantPageSource.TEXT_LAYER }
+    val failedPageCount: Int get() = pages.count { it.source == AssistantPageSource.FAILED }
+
+    init {
+        val built = ArrayList<Passage>()
+        var order = 0
+        for (page in pages.sortedBy { it.pageIndex }) {
+            for (sentence in splitSentences(page.text)) {
+                if (sentence.length >= 3 && sentence.any { it.isLetter() }) {
+                    built += Passage(page.pageIndex, sentence, order++)
+                }
+            }
+        }
+        passages = built
+        // Precompute once, linearly: frequencies, term sets and an
+        // inverted index. Queries then score only passages containing a
+        // query term instead of re-tokenising/re-normalising the whole
+        // document on every question (the old O(n) scan per query, on
+        // top of index rebuilds, made large documents quadratic).
+        passageTokens = passages.map { contentTokens(it.text) }
+        passageTermFreq = passageTokens.map { it.groupingBy { t -> t }.eachCount() }
+        passageTermSets = passageTermFreq.map { it.keys }
+        val df = HashMap<String, Int>()
+        val postingLists = HashMap<String, MutableList<Int>>()
+        for ((position, terms) in passageTermSets.withIndex()) {
+            for (t in terms) {
+                df[t] = (df[t] ?: 0) + 1
+                postingLists.getOrPut(t) { ArrayList() } += position
+            }
+        }
+        docFreq = df
+        postings = postingLists
+        avgLen = if (passageTokens.isEmpty()) 0.0
+        else passageTokens.sumOf { it.size }.toDouble() / passageTokens.size
+        // Surface forms so quiz options show words as written in the
+        // document (hamzas, ta marbuta, capitals), not normalised keys.
+        val surfaceCounts = HashMap<String, HashMap<String, Int>>()
+        val wordRegex = Regex("[\\p{L}\\p{N}]+")
+        for (passage in passages) {
+            for (m in wordRegex.findAll(passage.text)) {
+                val key = normalizeForSearch(m.value)
+                if (key.length < 2) continue
+                val perSurface = surfaceCounts.getOrPut(key) { HashMap() }
+                perSurface[m.value] = (perSurface[m.value] ?: 0) + 1
+            }
+        }
+        surfaceForms = surfaceCounts.mapValues { (_, perSurface) ->
+            perSurface.maxByOrNull { it.value }!!.key
+        }
+    }
+
+    fun idf(term: String): Double {
+        val df = docFreq[term] ?: return 0.0
+        val n = passages.size.toDouble()
+        return max(0.0, ln(1.0 + (n - df + 0.5) / (df + 0.5)))
+    }
+
+    /** BM25 retrieval. Returns passages with score, best first. */
+    fun retrieve(
+        query: String,
+        limit: Int = 5,
+        pageRange: IntRange? = null
+    ): List<Pair<Passage, Double>> {
+        val terms = contentTokens(query).distinct()
+        if (terms.isEmpty() || passages.isEmpty()) return emptyList()
+        val k1 = 1.5
+        val b = 0.75
+        val candidatePositions = sortedSetOf<Int>()
+        for (term in terms) postings[term]?.let { candidatePositions += it }
+        val scored = ArrayList<Pair<Passage, Double>>()
+        for (i in candidatePositions) {
+            val passage = passages[i]
+            if (pageRange != null && passage.pageIndex !in pageRange) continue
+            val tokens = passageTokens[i]
+            if (tokens.isEmpty()) continue
+            val freq = passageTermFreq[i]
+            var score = 0.0
+            for (term in terms) {
+                val tf = freq[term] ?: continue
+                val denom = tf + k1 * (1 - b + b * tokens.size / max(1.0, avgLen))
+                score += idf(term) * (tf * (k1 + 1)) / denom
+            }
+            // Exact phrase bonus (adjacent content terms) helps names.
+            if (terms.size > 1 && containsPhrase(tokens, terms)) score *= 1.5
+            if (score > 0.0) scored += passage to score
+        }
+        return scored.sortedByDescending { it.second }.take(limit)
+    }
+
+    private fun containsPhrase(tokens: List<String>, phrase: List<String>): Boolean {
+        if (phrase.size > tokens.size) return false
+        outer@ for (start in 0..tokens.size - phrase.size) {
+            for (j in phrase.indices) {
+                if (tokens[start + j] != phrase[j]) continue@outer
+            }
+            return true
+        }
+        return false
+    }
+
+    /** Most informative terms of a passage set (for quiz/compare). */
+    fun keyTerms(from: List<Passage>, limit: Int = 12): List<String> {
+        val scores = HashMap<String, Double>()
+        for (p in from) {
+            for (t in termSetOf(p)) {
+                if (t.length >= 3 && t.any { it.isLetter() }) {
+                    scores[t] = (scores[t] ?: 0.0) + idf(t) + 0.1
+                }
+            }
+        }
+        return scores.entries.sortedByDescending { it.value }
+            .take(limit).map { it.key }
+    }
+}
+
+internal fun splitSentences(text: String): List<String> {
+    val cleaned = text.replace(Regex("[ \\t]+"), " ").trim()
+    if (cleaned.isEmpty()) return emptyList()
+    val parts = cleaned.split(Regex("(?<=[.!؟?؛\\n])\\s+|\\n{2,}"))
+    val out = ArrayList<String>()
+    for (part in parts) {
+        val s = part.replace("\n", " ").trim().trim('-', '•', '*', ' ')
+        if (s.isEmpty()) continue
+        if (s.length <= 600) out += s
+        else {
+            // Long block: chunk on commas / fixed windows so retrieval
+            // and citations stay precise.
+            var rest = s
+            while (rest.length > 600) {
+                var cut = rest.lastIndexOf('،', 600)
+                if (cut < 200) cut = rest.lastIndexOf(',', 600)
+                if (cut < 200) cut = 600
+                out += rest.substring(0, cut + 1).trim()
+                rest = rest.substring(cut + 1).trim()
+            }
+            if (rest.isNotEmpty()) out += rest
+        }
+    }
+    return out
+}
+
+// ---------------------------------------------------------------------
+// Engine: intent routing + grounded composition
+// ---------------------------------------------------------------------
+
+object AssistantEngine {
+
+    private fun noAnswer(arabic: Boolean, detail: String = ""): AssistantAnswer {
+        val base = if (arabic) {
+            "لا توجد إجابة عن هذا في نص المستند الحالي. " +
+                "أجيب فقط مما ورد في الصفحات، ولا أختلق معلومات من خارجها."
+        } else {
+            "There is no answer to this in the current document's text. " +
+                "I only answer from what the pages contain and do not invent information."
+        }
+        return AssistantAnswer(
+            text = if (detail.isBlank()) base else "$base\n$detail",
+            noAnswer = true
+        )
+    }
+
+    private fun noText(arabic: Boolean): AssistantAnswer = AssistantAnswer(
+        text = if (arabic) {
+            "لم أجد نصاً قابلاً للقراءة في هذا المستند (لا طبقة نص، وتعذّر OCR). " +
+                "جرّب أداة OCR من الشاشة الرئيسية ثم أعد المحاولة."
+        } else {
+            "I found no readable text in this document (no text layer and OCR " +
+                "could not read it). Try the OCR tool from Home, then retry."
+        },
+        noAnswer = true
+    )
+
+    /**
+     * Whole-token intent matching. Substring matching misrouted real
+     * questions ("متى اختبار الكيمياء؟" became a quiz, "المشرحة"
+     * contained "شرح"), so intents now match complete tokens after
+     * stripping Arabic clitics (و/ف/ال/بال/لل) and normalisation.
+     */
+    private fun intentTokens(request: String): Set<String> {
+        val out = HashSet<String>()
+        for (token in tokenize(request)) {
+            out += token
+            var stem = token
+            if (stem.length > 3 && (stem[0] == 'و' || stem[0] == 'ف')) {
+                stem = stem.substring(1); out += stem
+            }
+            if (stem.startsWith("بال") && stem.length > 4) out += stem.substring(3)
+            if (stem.startsWith("لل") && stem.length > 3) out += stem.substring(2)
+            if (stem.startsWith("ال") && stem.length > 3) out += stem.substring(2)
+        }
+        return out
+    }
+
+    private fun Set<String>.hasAny(vararg words: String): Boolean =
+        words.any { normalizeForSearch(it) in this }
+
+    private fun Set<String>.hasStem(vararg stems: String): Boolean =
+        stems.any { stem ->
+            val n = normalizeForSearch(stem)
+            any { it == n || it.startsWith(n) }
+        }
+
+    fun respond(index: DocumentIndex, request: String, arabic: Boolean): AssistantAnswer {
+        val req = request.trim()
+        if (req.isEmpty()) return noAnswer(arabic)
+        if (!index.hasText) return noText(arabic)
+        val tokens = intentTokens(req)
+        val tokenCount = tokenize(req).size
+
+        // Compare first: "اشرح الفرق بين X وY" is a comparison.
+        if (tokens.hasAny("قارن", "مقارنة", "compare") ||
+            (tokens.hasAny("الفرق", "فرق") && tokens.hasAny("بين"))
+        ) {
+            return compare(index, req, arabic)
+        }
+        // Page-range summary: "لخص صفحة 3" / "summarize pages 2-4"
+        if (tokens.hasStem("لخص", "تلخيص", "ملخص", "اختصر", "summar")) {
+            return summarizeRequest(index, req, arabic)
+        }
+        val extractVerb = tokens.hasAny(
+            "استخرج", "اذكر", "اعرض", "اكتب", "هات", "extract", "list"
+        ) || (tokens.hasAny("ما") && tokens.hasAny("هي", "هو"))
+        when {
+            extractVerb && tokens.hasAny(
+                "أسماء", "اسماء", "أشخاص", "اشخاص", "names", "people"
+            ) -> return extractNames(index, arabic)
+            extractVerb && tokens.hasAny("تواريخ", "تاريخ", "مواعيد", "dates") ->
+                return extractDates(index, arabic)
+            extractVerb && tokens.hasAny(
+                "أرقام", "ارقام", "قيم", "مبالغ", "numbers"
+            ) -> return extractNumbers(index, arabic)
+        }
+        // Quiz only when generation is actually requested: a creation
+        // verb, an explicit count, or a bare short request. A question
+        // *about* an exam ("متى اختبار الكيمياء؟") is answered, not
+        // turned into a quiz.
+        val quizNoun = tokens.hasStem("أسئلة", "اختبار", "امتحان", "quiz", "question")
+        val createVerb = tokens.hasAny(
+            "أنشئ", "انشئ", "اصنع", "اعمل", "كوّن", "كون", "ضع", "اكتب",
+            "create", "make", "generate", "give"
+        )
+        val questionWord = tokens.hasAny(
+            "متى", "ما", "هل", "أين", "اين", "كيف", "لماذا", "من", "كم",
+            "when", "what", "where", "how", "why", "who"
+        )
+        if (quizNoun && (createVerb || parseCount(req) != null ||
+                (tokenCount <= 3 && !questionWord))
+        ) {
+            return quiz(index, parseCount(req) ?: 5, arabic)
+        }
+        if (tokens.hasAny(
+                "اشرح", "شرح", "وضح", "فسّر", "فسر", "المقصود", "مقصود",
+                "معنى", "explain"
+            )
+        ) {
+            return explain(index, req, arabic)
+        }
+        return answerQuestion(index, req, arabic)
+    }
+
+    /** What page scope a summary request actually asked for. */
+    internal sealed interface PageRequest {
+        data object Whole : PageRequest
+        data class Range(
+            val range: IntRange,
+            /** Requested end beyond the document, clamped to its end. */
+            val clampedFrom: Int? = null
+        ) : PageRequest
+        /** Explicit page(s) that do not exist in this document. */
+        data class Invalid(val requested: String) : PageRequest
+    }
+
+    internal fun parsePageRange(request: String, pageCount: Int): IntRange? =
+        (parsePageRequest(request, pageCount) as? PageRequest.Range)?.range
+
+    internal fun parsePageRequest(
+        request: String,
+        pageCount: Int
+    ): PageRequest {
+        if (pageCount <= 0) return PageRequest.Whole
+        val norm = normalizeForSearch(request)
+        // Explicit "pages A-B" (keyword adjacent to the numbers).
+        val explicit = Regex(
+            "(?:صفحات|صفحه|صفحة|pages?)\\s*(\\d+)\\s*(?:-|–|الى|to)\\s*(\\d+)"
+        ).find(norm)
+        if (explicit != null) {
+            val a = explicit.groupValues[1].toIntOrNull()
+                ?: return PageRequest.Whole
+            val b = explicit.groupValues[2].toIntOrNull()
+                ?: return PageRequest.Whole
+            // Year-like numbers are never pages, keyword or not.
+            if (a > 999 || b > 999) return PageRequest.Whole
+            val lo = minOf(a, b)
+            val hi = maxOf(a, b)
+            if (lo !in 1..pageCount) {
+                return PageRequest.Invalid("$lo–$hi")
+            }
+            return PageRequest.Range(
+                (lo - 1)..(minOf(hi, pageCount) - 1),
+                clampedFrom = if (hi > pageCount) hi else null
+            )
+        }
+        // Bare "A-B" is a page range only if it fits the document
+        // (so "لخص 2020-2024" summarises the document, not its last
+        // page); a half-fitting range is an explicit error, never a
+        // silent whole-document summary.
+        val range = Regex("(\\d+)\\s*(?:-|–|الى|to)\\s*(\\d+)").find(norm)
+        if (range != null) {
+            val a = range.groupValues[1].toIntOrNull()
+                ?: return PageRequest.Whole
+            val b = range.groupValues[2].toIntOrNull()
+                ?: return PageRequest.Whole
+            if (a > 999 || b > 999) return PageRequest.Whole
+            val lo = minOf(a, b)
+            val hi = maxOf(a, b)
+            return when {
+                lo in 1..pageCount && hi <= pageCount ->
+                    PageRequest.Range((lo - 1)..(hi - 1))
+                lo in 1..pageCount ->
+                    PageRequest.Range(
+                        (lo - 1)..(pageCount - 1), clampedFrom = hi
+                    )
+                else -> PageRequest.Invalid("$lo–$hi")
+            }
+        }
+        val single = Regex("(?:صفحه|صفحة|page)\\s*(\\d+)").find(norm)
+            ?: return PageRequest.Whole
+        val page = single.groupValues[1].toIntOrNull()
+            ?: return PageRequest.Whole
+        if (page > 999) return PageRequest.Whole
+        if (page !in 1..pageCount) return PageRequest.Invalid("$page")
+        return PageRequest.Range((page - 1)..(page - 1))
+    }
+
+    /**
+     * Summary with an explicit page scope, checked against the real
+     * document (not the partial index): a nonexistent page is an
+     * error, a not-yet-indexed page says so, and neither silently
+     * degrades into a whole-document summary.
+     */
+    fun summarizeRequest(
+        index: DocumentIndex,
+        request: String,
+        arabic: Boolean
+    ): AssistantAnswer {
+        return when (val scope = parsePageRequest(request, index.totalPageCount)) {
+            is PageRequest.Whole -> summarize(index, null, arabic)
+            is PageRequest.Invalid -> AssistantAnswer(
+                text = if (arabic) {
+                    "لا توجد صفحة ${scope.requested} في هذا المستند؛ " +
+                        "عدد صفحاته ${index.totalPageCount}."
+                } else {
+                    "There is no page ${scope.requested} in this document; " +
+                        "it has ${index.totalPageCount} pages."
+                },
+                noAnswer = true
+            )
+            is PageRequest.Range -> {
+                val failed = index.pages
+                    .filter {
+                        it.pageIndex in scope.range &&
+                            it.source == AssistantPageSource.FAILED
+                    }
+                    .map { it.pageIndex }
+                val missing = scope.range.filter {
+                    it !in index.indexedPageIndices
+                }
+                if (missing.size + failed.size == scope.range.count()) {
+                    val pagesLabel = if (scope.range.first == scope.range.last) {
+                        pageLabel(scope.range.first, arabic)
+                    } else if (arabic) {
+                        "الصفحات ${scope.range.first + 1}–${scope.range.last + 1}"
+                    } else {
+                        "pages ${scope.range.first + 1}–${scope.range.last + 1}"
+                    }
+                    AssistantAnswer(
+                        text = if (failed.isNotEmpty() && missing.isEmpty()) {
+                            if (arabic) {
+                                "تعذّر استخراج نص $pagesLabel " +
+                                    "(خطأ استخراج، وليست بالضرورة ممسوحة). " +
+                                    "أعد فتح المساعد للمحاولة مجدداً."
+                            } else {
+                                "Text extraction failed for $pagesLabel " +
+                                    "(an extraction error, not necessarily " +
+                                    "a scan). Reopen the assistant to retry."
+                            }
+                        } else if (arabic) {
+                            "لم تُفهرس $pagesLabel بعد " +
+                                "(فُهرست ${index.indexedPageCount} من " +
+                                "${index.totalPageCount} صفحة). " +
+                                "انتظر اكتمال الفهرسة ثم أعد الطلب."
+                        } else {
+                            "$pagesLabel not indexed yet " +
+                                "(${index.indexedPageCount} of " +
+                                "${index.totalPageCount} pages indexed). " +
+                                "Wait for indexing to finish, then retry."
+                        },
+                        noAnswer = true
+                    )
+                } else {
+                    val notes = ArrayList<String>()
+                    if (scope.clampedFrom != null) {
+                        notes += if (arabic) {
+                            "تنبيه: طلبت حتى صفحة ${scope.clampedFrom} " +
+                                "والمستند ${index.totalPageCount} صفحة، " +
+                                "فلخّصت حتى نهايته."
+                        } else {
+                            "Note: you asked up to page ${scope.clampedFrom} " +
+                                "but the document has ${index.totalPageCount} " +
+                                "pages, so I summarised to its end."
+                        }
+                    }
+                    if (failed.isNotEmpty()) {
+                        notes += if (arabic) {
+                            "تنبيه: تعذّر استخراج الصفحات " +
+                                failed.joinToString("، ") { "${it + 1}" } +
+                                " فهي غير مشمولة في هذا الملخص."
+                        } else {
+                            "Note: extraction failed for pages " +
+                                failed.joinToString(", ") { "${it + 1}" } +
+                                "; they are not included in this summary."
+                        }
+                    }
+                    if (missing.isNotEmpty()) {
+                        notes += if (arabic) {
+                            "تنبيه: لم تُفهرس بعد الصفحات " +
+                                missing.joinToString("، ") { "${it + 1}" } +
+                                " فهي غير مشمولة في هذا الملخص."
+                        } else {
+                            "Note: pages " +
+                                missing.joinToString(", ") { "${it + 1}" } +
+                                " are not indexed yet and are not included."
+                        }
+                    }
+                    val answer = summarize(index, scope.range, arabic)
+                    if (notes.isEmpty() || answer.noAnswer) {
+                        answer
+                    } else {
+                        answer.copy(
+                            text = answer.text + "\n\n" +
+                                notes.joinToString("\n")
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Requested quiz count: a number next to the quiz noun or creation
+     * verb only, so a year in the topic ("أسئلة عن عام 2026") is not
+     * read as "20 questions".
+     */
+    internal fun parseCount(request: String): Int? {
+        val norm = normalizeForSearch(request)
+        val patterns = listOf(
+            Regex("(\\d+)\\s*(?:اسيله|سوال|questions?)"),
+            Regex(
+                "(?:انشي|انشئ|اصنع|اعمل|كون|ضع|create|make|generate)\\s*(\\d+)"
+            )
+        )
+        for (pattern in patterns) {
+            val value = pattern.find(norm)?.groupValues?.get(1)
+                ?.toIntOrNull() ?: continue
+            if (value in 1..50) return value.coerceIn(1, 20)
+        }
+        // Normalised "سؤالين" (dual) is an explicit count of two.
+        if (Regex("(?:^|\\s)سوالين(?:\\s|$)").containsMatchIn(norm)) return 2
+        return null
+    }
+
+    /**
+     * Grounding gate. A fixed BM25 score threshold rejects valid hits in
+     * small documents (idf is tiny when there are few passages), so the
+     * gate is query-term coverage in the top hit. One of two terms
+     * matching is NOT enough ("عاصمة اليابان" must not quote a passage
+     * about "عاصمة فرنسا"): a two-term query needs both terms, a
+     * longer query needs at least two terms covering at least half.
+     */
+    internal fun isGrounded(
+        hits: List<Pair<Passage, Double>>,
+        query: String
+    ): Boolean {
+        if (hits.isEmpty()) return false
+        val terms = contentTokens(query).distinct()
+        if (terms.isEmpty()) return false
+        val topTokens = contentTokens(hits.first().first.text).toSet()
+        val covered = terms.count { it in topTokens }
+        if (covered == 0) return false
+        if (terms.size == 1) return covered == 1
+        if (terms.size == 2) return covered == 2
+        val coverage = covered.toDouble() / terms.size
+        return covered >= 2 && coverage >= 0.5
+    }
+
+    /**
+     * Passages worth quoting for [query]: each quoted passage must
+     * itself cover the query (same bar as [isGrounded] per passage),
+     * so weak one-word hits never ride along as misleading quotes.
+     */
+    internal fun groundedHits(
+        index: DocumentIndex,
+        hits: List<Pair<Passage, Double>>,
+        query: String
+    ): List<Pair<Passage, Double>> {
+        val terms = contentTokens(query).distinct()
+        if (terms.isEmpty()) return emptyList()
+        return hits.filter { (passage, _) ->
+            val topTokens = index.termSetOf(passage)
+            val covered = terms.count { it in topTokens }
+            when {
+                terms.size == 1 -> covered == 1
+                terms.size == 2 -> covered == 2
+                else -> covered >= 2 &&
+                    covered.toDouble() / terms.size >= 0.5
+            }
+        }
+    }
+
+    // ---------------- Ask / explain ----------------
+
+    fun answerQuestion(
+        index: DocumentIndex,
+        question: String,
+        arabic: Boolean
+    ): AssistantAnswer {
+        val hits = index.retrieve(question, limit = 4)
+        if (!isGrounded(hits, question)) return noAnswer(arabic)
+        val top = groundedHits(index, hits, question).take(3)
+        if (top.isEmpty()) return noAnswer(arabic)
+        val intro = if (arabic) "بحسب نص المستند:" else "According to the document:"
+        val body = top.joinToString("\n\n") { (p, _) ->
+            "• ${p.text} [${pageLabel(p.pageIndex, arabic)}]"
+        }
+        return AssistantAnswer(
+            text = "$intro\n$body",
+            citations = top.map { AssistantCitation(it.first.pageIndex, it.first.text) }
+        )
+    }
+
+    fun explain(index: DocumentIndex, request: String, arabic: Boolean): AssistantAnswer {
+        val topic = request
+            .replace(Regex("(?i)اشرح|شرح|explain|وضح|ما المقصود ب?|ما معنى|معنى"), " ")
+            .trim(' ', '؟', '?', ':', '：')
+        val query = topic.ifBlank { request }
+        val hits = index.retrieve(query, limit = 6)
+        if (!isGrounded(hits, query)) return noAnswer(arabic)
+        // Prefer definition-like sentences, then strongest passages.
+        val definitionHints = listOf(
+            "هو", "هي", "يعني", "يقصد", "تعريف", "عبارة عن", "is defined",
+            "refers to", "means", "is a", "is an"
+        )
+        val ranked = groundedHits(index, hits, query)
+            .sortedByDescending { (p, score) ->
+            score + if (definitionHints.any {
+                    normalizeForSearch(p.text).contains(normalizeForSearch(it))
+                }
+            ) 0.8 else 0.0
+        }.take(3)
+        val intro = if (arabic) {
+            "شرح «$query» كما ورد في المستند:"
+        } else {
+            "Explaining \"$query\" as stated in the document:"
+        }
+        val body = ranked.joinToString("\n\n") { (p, _) ->
+            "• ${p.text} [${pageLabel(p.pageIndex, arabic)}]"
+        }
+        return AssistantAnswer(
+            text = "$intro\n$body",
+            citations = ranked.map { AssistantCitation(it.first.pageIndex, it.first.text) }
+        )
+    }
+
+    // ---------------- Summarise (extractive) ----------------
+
+    fun summarize(
+        index: DocumentIndex,
+        pageRange: IntRange?,
+        arabic: Boolean
+    ): AssistantAnswer {
+        val pool = index.passages.filter {
+            pageRange == null || it.pageIndex in pageRange
+        }
+        if (pool.isEmpty()) {
+            return noAnswer(
+                arabic,
+                if (arabic) "لا نص في الصفحات المطلوبة." else "No text in the requested pages."
+            )
+        }
+        val target = when {
+            pool.size <= 6 -> pool.size
+            pageRange != null && pageRange.first == pageRange.last -> 5
+            else -> 8
+        }
+        // Score: sum of idf of distinct terms, length-normalised, with a
+        // small lead bias (introductions usually carry the thesis).
+        val scored = pool.map { p ->
+            val terms = index.termSetOf(p)
+            val base = terms.sumOf { index.idf(it) } /
+                max(1.0, ln(2.0 + terms.size))
+            val lead = if (p.order < 5) 0.35 else 0.0
+            p to (base + lead)
+        }.sortedByDescending { it.second }
+        // Diversify across pages, then present in document order.
+        val chosen = ArrayList<Passage>()
+        val perPage = HashMap<Int, Int>()
+        for ((p, _) in scored) {
+            if (chosen.size >= target) break
+            val used = perPage[p.pageIndex] ?: 0
+            if (used >= 2 && scored.size > target) continue
+            chosen += p
+            perPage[p.pageIndex] = used + 1
+        }
+        if (chosen.size < target) {
+            for ((p, _) in scored) {
+                if (chosen.size >= target) break
+                if (p !in chosen) chosen += p
+            }
+        }
+        val ordered = chosen.sortedBy { it.order }
+        val scope = when {
+            pageRange == null -> if (arabic) "المستند كاملاً" else "the whole document"
+            pageRange.first == pageRange.last ->
+                pageLabel(pageRange.first, arabic)
+            else -> if (arabic) {
+                "الصفحات ${pageRange.first + 1}–${pageRange.last + 1}"
+            } else {
+                "pages ${pageRange.first + 1}–${pageRange.last + 1}"
+            }
+        }
+        val intro = if (arabic) {
+            "ملخص استخلاصي من $scope (أهم الجمل كما وردت، بمراجعها):"
+        } else {
+            "Extractive summary of $scope (key sentences as written, with references):"
+        }
+        val body = ordered.joinToString("\n\n") { p ->
+            "• ${p.text} [${pageLabel(p.pageIndex, arabic)}]"
+        }
+        return AssistantAnswer(
+            text = "$intro\n$body",
+            citations = ordered.map { AssistantCitation(it.pageIndex, it.text) }
+        )
+    }
+
+    // ---------------- Extraction ----------------
+
+    private data class Found(val value: String, val pages: MutableSet<Int>)
+
+    private fun renderFound(
+        titleAr: String,
+        titleEn: String,
+        found: List<Found>,
+        arabic: Boolean,
+        emptyAr: String,
+        emptyEn: String
+    ): AssistantAnswer {
+        if (found.isEmpty()) {
+            return AssistantAnswer(
+                text = if (arabic) emptyAr else emptyEn, noAnswer = true
+            )
+        }
+        val title = if (arabic) titleAr else titleEn
+        val body = found.take(60).joinToString("\n") { f ->
+            "• ${f.value} — " + f.pages.sorted()
+                .joinToString("، ") { pageLabel(it, arabic) }
+        }
+        val more = if (found.size > 60) {
+            if (arabic) "\n…و${found.size - 60} أخرى." else "\n…and ${found.size - 60} more."
+        } else ""
+        return AssistantAnswer(
+            text = "$title (${found.size}):\n$body$more",
+            citations = found.take(60).flatMap { f ->
+                f.pages.sorted().map { AssistantCitation(it, f.value) }
+            }.distinctBy { it.pageIndex }
+        )
+    }
+
+    /** Real-calendar check; Hijri months allow 1..30 (29/30 varies). */
+    internal fun isValidCalendarDate(
+        day: Int,
+        month: Int,
+        year: Int,
+        hijri: Boolean = false
+    ): Boolean {
+        if (month !in 1..12 || day < 1) return false
+        if (hijri) return day <= 30 && year in 1..2000
+        if (year !in 1000..2999) return false
+        val leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+        val daysInMonth = when (month) {
+            2 -> if (leap) 29 else 28
+            4, 6, 9, 11 -> 30
+            else -> 31
+        }
+        return day <= daysInMonth
+    }
+
+    fun extractDates(index: DocumentIndex, arabic: Boolean): AssistantAnswer {
+        val gregorianAr = listOf(
+            "يناير", "فبراير", "مارس", "ابريل", "أبريل", "مايو", "يونيو",
+            "يوليو", "اغسطس", "أغسطس", "سبتمبر", "اكتوبر", "أكتوبر",
+            "نوفمبر", "ديسمبر"
+        )
+        val hijriAr = listOf(
+            "محرم", "صفر", "ربيع الاول", "ربيع الأول", "ربيع الثاني",
+            "جمادى الاولى", "جمادى الأولى", "جمادى الثانية", "رجب",
+            "شعبان", "رمضان", "شوال", "ذو القعدة", "ذو الحجة"
+        )
+        val monthsEn = listOf(
+            "January", "February", "March", "April", "May", "June", "July",
+            "August", "September", "October", "November", "December"
+        )
+        fun monthNumber(name: String): Pair<Int, Boolean>? {
+            val n = normalizeForSearch(name)
+            // Canonical spellings only; hamza variants normalise onto
+            // these (أبريل -> ابريل, أكتوبر -> اكتوبر, ...).
+            val gregorianCanonical = listOf(
+                "يناير", "فبراير", "مارس", "ابريل", "مايو", "يونيو",
+                "يوليو", "اغسطس", "سبتمبر", "اكتوبر", "نوفمبر", "ديسمبر"
+            )
+            gregorianCanonical.forEachIndexed { i, m ->
+                if (normalizeForSearch(m) == n) return (i + 1) to false
+            }
+            val hijriCanonical = listOf(
+                "محرم", "صفر", "ربيع الاول", "ربيع الثاني", "جمادى الاولى",
+                "جمادى الثانية", "رجب", "شعبان", "رمضان", "شوال",
+                "ذو القعدة", "ذو الحجة"
+            )
+            hijriCanonical.forEachIndexed { i, m ->
+                if (normalizeForSearch(m) == n) return (i + 1) to true
+            }
+            monthsEn.forEachIndexed { i, m ->
+                if (m.equals(name, ignoreCase = true)) return (i + 1) to false
+            }
+            return null
+        }
+        val monthsArPattern = (gregorianAr + hijriAr).joinToString("|")
+        val monthsEnPattern = monthsEn.joinToString("|")
+        // Each pattern validates its captured day/month/year, so
+        // 31/02/2026 or "31 أبريل 2026" are never extracted as dates.
+        val patterns: List<Pair<Regex, (MatchResult) -> Boolean>> = listOf(
+            Regex("(?<!\\d)(\\d{1,2})[/\\-.](\\d{1,2})[/\\-.](\\d{2,4})\\b") to { m ->
+                val year = m.groupValues[3].toInt()
+                isValidCalendarDate(
+                    m.groupValues[1].toInt(), m.groupValues[2].toInt(),
+                    if (year < 100) 2000 + year else year
+                )
+            },
+            Regex("(?<!\\d)(\\d{4})[/\\-.](\\d{1,2})[/\\-.](\\d{1,2})\\b") to { m ->
+                isValidCalendarDate(
+                    m.groupValues[3].toInt(), m.groupValues[2].toInt(),
+                    m.groupValues[1].toInt()
+                )
+            },
+            Regex(
+                "(?<!\\d)(\\d{1,2})\\s+($monthsArPattern)\\s+(\\d{4})" +
+                    "\\s*(?:هـ|م|هجري|ميلادي)?"
+            ) to { m ->
+                val month = monthNumber(m.groupValues[2])
+                month != null && isValidCalendarDate(
+                    m.groupValues[1].toInt(), month.first,
+                    m.groupValues[3].toInt(), hijri = month.second
+                )
+            },
+            Regex(
+                "(?i)(?<![A-Za-z])($monthsEnPattern)\\s+(\\d{1,2}),?\\s+(\\d{4})\\b"
+            ) to { m ->
+                val month = monthNumber(m.groupValues[1])
+                month != null && isValidCalendarDate(
+                    m.groupValues[2].toInt(), month.first,
+                    m.groupValues[3].toInt()
+                )
+            },
+            Regex(
+                "(?i)(?<!\\d)(\\d{1,2})\\s+($monthsEnPattern)\\s+(\\d{4})\\b"
+            ) to { m ->
+                val month = monthNumber(m.groupValues[2])
+                month != null && isValidCalendarDate(
+                    m.groupValues[1].toInt(), month.first,
+                    m.groupValues[3].toInt()
+                )
+            },
+            Regex("(?<!\\d)(\\d{4})\\s*(?:هـ|هجرية|ميلادية)\\b") to { m ->
+                m.groupValues[1].toInt() in 1000..2999
+            }
+        )
+        val map = LinkedHashMap<String, Found>()
+        for (page in index.pages) {
+            val text = normalizeDigits(page.text)
+            for ((pattern, valid) in patterns) {
+                for (m in pattern.findAll(text)) {
+                    if (!valid(m)) continue
+                    val v = m.value.trim()
+                    map.getOrPut(normalizeForSearch(v)) { Found(v, mutableSetOf()) }
+                        .pages += page.pageIndex
+                }
+            }
+        }
+        return renderFound(
+            "التواريخ المستخرجة من النص", "Dates extracted from the text",
+            map.values.toList(), arabic,
+            "لم أجد تواريخ بصيغة واضحة في نص المستند.",
+            "No clearly formatted dates were found in the document text."
+        )
+    }
+
+    fun extractNumbers(index: DocumentIndex, arabic: Boolean): AssistantAnswer {
+        val pattern = Regex(
+            "(?<![\\p{L}\\d])\\d{1,3}(?:[,٬]\\d{3})+(?:\\.\\d+)?\\s*(?:%|٪|ريال|دولار|SAR|USD)?" +
+                "|(?<![\\p{L}\\d])\\d+(?:\\.\\d+)?\\s*(?:%|٪)" +
+                "|(?<![\\p{L}\\d])\\d+(?:\\.\\d+)?\\s*(?:ريال|دولار|يورو|كيلو|كم|متر|سم|ملم|لتر|غرام|كغ|ساعة|دقيقة|يوم|شهر|سنة|طالب|طالبة|صفحة|SAR|USD|EUR|km|kg|cm|mm|ml)\\b" +
+                "|(?<![\\p{L}\\d])\\d{4,}(?:\\.\\d+)?\\b"
+        )
+        val map = LinkedHashMap<String, Found>()
+        for (page in index.pages) {
+            val text = normalizeDigits(page.text)
+            for (m in pattern.findAll(text)) {
+                val v = m.value.trim()
+                if (v.isBlank()) continue
+                map.getOrPut(normalizeForSearch(v)) { Found(v, mutableSetOf()) }
+                    .pages += page.pageIndex
+            }
+        }
+        return renderFound(
+            "الأرقام والقيم المستخرجة من النص", "Numbers and values extracted from the text",
+            map.values.toList(), arabic,
+            "لم أجد أرقاماً أو قيماً واضحة في نص المستند.",
+            "No clear numbers or values were found in the document text."
+        )
+    }
+
+    fun extractNames(index: DocumentIndex, arabic: Boolean): AssistantAnswer {
+        val map = LinkedHashMap<String, Found>()
+        fun add(value: String, page: Int) {
+            val v = value.trim().trim('،', ',', '.', ':', '؛')
+            if (v.length < 3) return
+            map.getOrPut(normalizeForSearch(v)) { Found(v, mutableSetOf()) }
+                .pages += page
+        }
+        val titlesAr = "الأستاذ|الاستاذ|الدكتور|الدكتورة|السيد|السيدة|الشيخ|المهندس|" +
+            "المعلم|الطالب|الطالبة|الأمير|الملك|الوزير|المدير|البروفيسور"
+        val arabicName = Regex(
+            "(?:$titlesAr)\\s+([\\p{InArabic}]{2,}(?:\\s+[\\p{InArabic}]{2,}){0,5})"
+        )
+        // Capitalised Latin sequences (not sentence-initial single words).
+        val latinName = Regex(
+            "\\b([A-Z][a-z]+(?:\\s+(?:[A-Z][a-z]+|bin|ibn|al-\\w+)){1,3})\\b"
+        )
+        val stopStarts = setOf(
+            "The", "This", "That", "Page", "Chapter", "Figure", "Table",
+            "Section", "Introduction", "Conclusion"
+        )
+        // Words that end a name: verbs/particles a greedy capture would
+        // otherwise swallow ("سلمان سليم حضر الاجتماع" -> "سلمان سليم").
+        // Compared normalised, so hamza/ta-marbuta variants all match.
+        val nameStopWords = setOf(
+            "إن", "أن", "قال", "قالت", "في", "من", "إلى", "على", "عن",
+            "مع", "بعد", "قبل", "عند", "لدى", "بين", "كان", "كانت",
+            "يكون", "أصبح", "ليس", "ليست", "هو", "هي", "هذا", "هذه",
+            "الذي", "التي", "ما", "لا", "لم", "لن", "قد", "تم", "ثم",
+            "أو", "بل", "لكن", "حتى", "إذا", "لو", "عندما", "حيث",
+            "كل", "أي", "غير", "نحو", "عبر", "ضمن", "خلال", "منذ",
+            "حول", "ضد", "دون", "أمام", "خلف", "فوق", "تحت", "لديه",
+            "عليه", "عليها", "إليه", "إليها", "فيه", "فيها", "منه",
+            "منها", "به", "بها", "له", "لها", "أكد", "أوضح", "ذكر",
+            "أشار", "وأضاف", "وقال", "وقالت", "حضر", "يعمل", "يدرس",
+            "يسكن", "تولى", "عُيّن", "بدأ", "يبدأ", "زار", "استقبل",
+            "التقى", "شارك", "حصل", "فاز", "نجح", "كتب", "ألف", "درّس"
+        ).map { normalizeForSearch(it) }.toSet()
+        val nameConnectors = setOf("بن", "ابن", "عبد", "آل", "أبو", "أم")
+            .map { normalizeForSearch(it) }.toSet()
+        for (page in index.pages) {
+            for (m in arabicName.findAll(page.text)) {
+                // Stop at stop-words, and at a definite-article noun
+                // after at least two name words ("سلمان سليم الاجتماع"
+                // -> "سلمان سليم") unless a connector precedes it
+                // ("عبد الله", "آل سعود" stay whole).
+                val captured = m.groupValues[1].split(Regex("\\s+"))
+                val kept = ArrayList<String>()
+                for (word in captured) {
+                    val norm = normalizeForSearch(word)
+                    if (norm in nameStopWords) break
+                    if (kept.size >= 2 && norm.startsWith("ال") &&
+                        normalizeForSearch(kept.last()) !in nameConnectors
+                    ) break
+                    kept += word
+                    if (kept.size >= 5) break
+                }
+                var words: List<String> = kept
+                // A trailing connector ("محمد بن") is not a name ending.
+                while (words.isNotEmpty() &&
+                    normalizeForSearch(words.last()) in nameConnectors
+                ) {
+                    words = words.dropLast(1)
+                }
+                if (words.isNotEmpty()) {
+                    add(words.joinToString(" "), page.pageIndex)
+                }
+            }
+            for (m in latinName.findAll(page.text)) {
+                val v = m.groupValues[1]
+                if (v.substringBefore(' ') in stopStarts) continue
+                add(v, page.pageIndex)
+            }
+        }
+        return renderFound(
+            "أسماء مرشحة مستخرجة من النص (تحقق منها، الاستخراج آلي)",
+            "Candidate names extracted from the text (automatic — please verify)",
+            map.values.toList(), arabic,
+            "لم أجد أسماء بصيغة واضحة (بعد لقب أو بحروف كبيرة) في نص المستند.",
+            "No clearly formatted names (after a title or capitalised) were found."
+        )
+    }
+
+    // ---------------- Quiz ----------------
+
+    fun quiz(index: DocumentIndex, count: Int, arabic: Boolean): AssistantAnswer {
+        val wanted = count.coerceIn(1, 20)
+        // Relax the passage-length bar until enough material exists:
+        // a short document must still yield its questions.
+        var pool = index.passages.filter { index.tokensOf(it).size >= 6 }
+        if (pool.size < wanted) {
+            pool = index.passages.filter { index.tokensOf(it).size >= 4 }
+        }
+        if (pool.isEmpty()) {
+            pool = index.passages.filter { index.termSetOf(it).isNotEmpty() }
+        }
+        if (pool.isEmpty()) return noAnswer(arabic)
+        val allTerms = index.keyTerms(index.passages, limit = 80)
+        val ranked = pool.sortedByDescending { passage ->
+            index.termSetOf(passage).sumOf { index.idf(it) }
+        }
+        // Candidate (passage, answer term) pairs in rounds: every
+        // passage's best term first (page-diverse), then second-best,
+        // and so on — so few passages can still produce the requested
+        // number of distinct questions instead of silently fewer.
+        val termsByPassage = ranked.map { passage ->
+            passage to index.termSetOf(passage)
+                .filter { it.length >= 3 && it.any { c -> c.isLetter() } }
+                .sortedByDescending { index.idf(it) }
+        }.filter { it.second.isNotEmpty() }
+        if (termsByPassage.isEmpty()) return noAnswer(arabic)
+        val maxRounds = termsByPassage.maxOf { it.second.size }
+        val candidates = ArrayList<Pair<Passage, String>>()
+        val usedTerms = HashSet<String>()
+        for (round in 0 until maxRounds) {
+            // Within a round prefer passages on pages not used yet.
+            val roundCandidates = termsByPassage
+                .filter { round < it.second.size }
+                .map { it.first to it.second[round] }
+                .sortedBy { (passage, _) ->
+                    candidates.count { it.first.pageIndex == passage.pageIndex }
+                }
+            for (candidate in roundCandidates) {
+                if (usedTerms.add(candidate.second)) candidates += candidate
+            }
+        }
+        val questions = StringBuilder()
+        val answers = StringBuilder()
+        val citations = ArrayList<AssistantCitation>()
+        var produced = 0
+        for ((passage, answerTerm) in candidates) {
+            if (produced >= wanted) break
+            val blanked = blankTerm(passage.text, answerTerm)
+            if (!blanked.contains("＿＿＿＿")) continue
+            val passageTerms = index.termSetOf(passage)
+            var distractors = allTerms
+                .filter { it != answerTerm && it !in passageTerms }
+                .distinctBy { index.surfaceForm(it) }
+                .take(3)
+            if (distractors.isEmpty()) {
+                // Tiny document: borrow other terms from the same
+                // passage as distractors rather than producing no
+                // question at all.
+                distractors = allTerms
+                    .filter { it != answerTerm }
+                    .distinctBy { index.surfaceForm(it) }
+                    .take(3)
+            }
+            // Options in surface form as written, not normalised keys
+            // (which distort hamzas/ta-marbuta/capitalisation).
+            val answerSurface = index.surfaceForm(answerTerm)
+            val optionSurfaces = (distractors.map { index.surfaceForm(it) } +
+                answerSurface).distinct()
+            if (optionSurfaces.size < 2) continue
+            val options = optionSurfaces
+                .sortedBy { (it.hashCode() + produced * 31) % 97 }
+            val letters = listOf("أ", "ب", "ج", "د")
+            val lettersEn = listOf("A", "B", "C", "D")
+            produced++
+            questions.append(
+                if (arabic) {
+                    "\n$produced. أكمل: $blanked [${pageLabel(passage.pageIndex, true)}]\n"
+                } else {
+                    "\n$produced. Complete: $blanked [${pageLabel(passage.pageIndex, false)}]\n"
+                }
+            )
+            options.forEachIndexed { j, option ->
+                questions.append(
+                    "   ${if (arabic) letters[j] else lettersEn[j]}) $option\n"
+                )
+            }
+            val correctIdx = options.indexOf(answerSurface)
+            answers.append(
+                if (arabic) "$produced: ${letters[correctIdx]} ($answerSurface)  "
+                else "$produced: ${lettersEn[correctIdx]} ($answerSurface)  "
+            )
+            citations += AssistantCitation(passage.pageIndex, passage.text)
+        }
+        if (produced == 0) return noAnswer(arabic)
+        val intro = if (arabic) {
+            "أسئلة اختيار من متعدد مولّدة آلياً من جمل المستند نفسه:"
+        } else {
+            "Multiple-choice questions generated automatically from the document's own sentences:"
+        }
+        // Honest shortfall: never silently deliver fewer than asked.
+        val shortfall = if (produced < wanted) {
+            if (arabic) {
+                "\n(طلبت $wanted أسئلة، لكن نص المستند لا يكفي إلا لـ$produced سؤالاً مميزاً.)"
+            } else {
+                "\n(You asked for $wanted questions, but the document text only supports $produced distinct ones.)"
+            }
+        } else {
+            ""
+        }
+        val keyLabel = if (arabic) "مفتاح الإجابات:" else "Answer key:"
+        return AssistantAnswer(
+            text = "$intro$shortfall\n$questions\n$keyLabel $answers",
+            citations = citations
+        )
+    }
+
+    private fun blankTerm(sentence: String, normalizedTerm: String): String {
+        // Blank the first surface word whose normalised form matches.
+        val wordRegex = Regex("[\\p{L}\\p{N}]+")
+        val match = wordRegex.findAll(sentence)
+            .firstOrNull { normalizeForSearch(it.value) == normalizedTerm }
+            ?: return sentence
+        return sentence.replaceRange(match.range, "＿＿＿＿")
+    }
+
+    // ---------------- Compare ----------------
+
+    fun compare(index: DocumentIndex, request: String, arabic: Boolean): AssistantAnswer {
+        val cleaned = request
+            .replace(
+                Regex("(?i)قارن بين|قارن|مقارنة بين|مقارنة|compare|الفرق بين"),
+                " "
+            ).trim(' ', '؟', '?', ':')
+        val parts = bestCompareParts(index, cleaned)
+        if (parts.size < 2) {
+            return AssistantAnswer(
+                text = if (arabic) {
+                    "اكتب المقارنة بصيغة: قارن بين (الأول) و(الثاني)."
+                } else {
+                    "Write it as: compare (first) and (second)."
+                },
+                noAnswer = true
+            )
+        }
+        val a = parts[0]
+        val b = parts[1]
+        val rawA = index.retrieve(a, limit = 3)
+        val rawB = index.retrieve(b, limit = 3)
+        val hitsA = groundedHits(index, rawA, a)
+        val hitsB = groundedHits(index, rawB, b)
+        if (!isGrounded(rawA, a) || !isGrounded(rawB, b) ||
+            hitsA.isEmpty() || hitsB.isEmpty()
+        ) {
+            val missing = if (!isGrounded(rawA, a)) a else b
+            return noAnswer(
+                arabic,
+                if (arabic) "لم أجد «$missing» في نص المستند للمقارنة."
+                else "\"$missing\" was not found in the document text to compare."
+            )
+        }
+        val termsA = index.keyTerms(hitsA.map { it.first }, 10).toSet()
+        val termsB = index.keyTerms(hitsB.map { it.first }, 10).toSet()
+        // Concept lists in original spelling, not normalised keys.
+        val shared = (termsA intersect termsB).take(8)
+            .map { index.surfaceForm(it) }
+        val onlyA = (termsA - termsB).take(8).map { index.surfaceForm(it) }
+        val onlyB = (termsB - termsA).take(8).map { index.surfaceForm(it) }
+        fun block(title: String, hits: List<Pair<Passage, Double>>): String =
+            title + "\n" + hits.joinToString("\n") { (p, _) ->
+                "• ${p.text} [${pageLabel(p.pageIndex, arabic)}]"
+            }
+        val text = buildString {
+            append(
+                if (arabic) "مقارنة من نص المستند بين «$a» و«$b»:\n\n"
+                else "Comparison from the document text between \"$a\" and \"$b\":\n\n"
+            )
+            append(block(if (arabic) "— $a:" else "— $a:", hitsA))
+            append("\n\n")
+            append(block(if (arabic) "— $b:" else "— $b:", hitsB))
+            append("\n\n")
+            append(
+                if (arabic) {
+                    "مفاهيم مشتركة في المقاطع: ${shared.joinToString("، ").ifBlank { "لا شيء واضح" }}\n" +
+                        "يتميز به «$a»: ${onlyA.joinToString("، ").ifBlank { "—" }}\n" +
+                        "يتميز به «$b»: ${onlyB.joinToString("، ").ifBlank { "—" }}"
+                } else {
+                    "Shared concepts in the passages: ${shared.joinToString(", ").ifBlank { "none clear" }}\n" +
+                        "Distinct to \"$a\": ${onlyA.joinToString(", ").ifBlank { "—" }}\n" +
+                        "Distinct to \"$b\": ${onlyB.joinToString(", ").ifBlank { "—" }}"
+                }
+            )
+        }
+        return AssistantAnswer(
+            text = text,
+            citations = (hitsA + hitsB).map {
+                AssistantCitation(it.first.pageIndex, it.first.text)
+            }
+        )
+    }
+
+    /**
+     * Candidate splits for "X و Y", "X والY" / "X وعلي" (attached waw,
+     * the common Arabic form), "X and Y", "X vs Y". Attached waw is
+     * ambiguous ("حب الوطن والمواطن"), so every candidate is scored by
+     * how well both sides actually retrieve from the document and the
+     * best-balanced split wins; separator strength breaks ties.
+     */
+    internal fun compareCandidates(cleaned: String): List<Pair<String, String>> {
+        val separators = listOf(
+            Regex("\\s+و\\s+") to 3,
+            Regex("\\s+(?:and|vs\\.?|مقابل)\\s+", RegexOption.IGNORE_CASE) to 3,
+            Regex("\\s+و(?=ال[\\p{L}])") to 2,
+            Regex("\\s+و(?=[\\p{L}]{2,})") to 1
+        )
+        val found = LinkedHashMap<Pair<String, String>, Int>()
+        for ((separator, strength) in separators) {
+            for (match in separator.findAll(cleaned)) {
+                val left = cleaned.substring(0, match.range.first)
+                    .trim(' ', '،', ',', '؟', '?', ':')
+                val right = cleaned.substring(match.range.last + 1)
+                    .trim(' ', '،', ',', '؟', '?', ':')
+                if (left.isBlank() || right.isBlank()) continue
+                val pair = left to right
+                if ((found[pair] ?: 0) < strength) found[pair] = strength
+            }
+        }
+        return found.entries
+            .sortedByDescending { it.value }
+            .map { it.key }
+    }
+
+    internal fun splitCompareParts(cleaned: String): List<String> {
+        val first = compareCandidates(cleaned).firstOrNull()
+            ?: return listOf(cleaned).filter { it.isNotBlank() }
+        return listOf(first.first, first.second)
+    }
+
+    private fun bestCompareParts(
+        index: DocumentIndex,
+        cleaned: String
+    ): List<String> {
+        val candidates = compareCandidates(cleaned)
+        if (candidates.isEmpty()) {
+            return listOf(cleaned).filter { it.isNotBlank() }
+        }
+        fun coverage(side: String): Double {
+            val terms = contentTokens(side).distinct()
+            if (terms.isEmpty()) return 0.0
+            val hits = index.retrieve(side, limit = 1)
+            if (hits.isEmpty()) return 0.0
+            val top = index.termSetOf(hits.first().first)
+            return terms.count { it in top }.toDouble() / terms.size
+        }
+        val best = candidates.withIndex().maxByOrNull { (order, pair) ->
+            val a = coverage(pair.first)
+            val b = coverage(pair.second)
+            // Balanced grounding first; earlier (stronger) separator
+            // wins ties via the small order penalty.
+            minOf(a, b) * 2.0 + a + b - order * 0.01
+        }!!.value
+        return listOf(best.first, best.second)
+    }
+
+    internal fun pageLabel(pageIndex: Int, arabic: Boolean): String =
+        if (arabic) "صفحة ${pageIndex + 1}" else "p. ${pageIndex + 1}"
+
+    private fun normalizeDigits(text: String): String {
+        val out = StringBuilder(text.length)
+        for (ch in text) {
+            when {
+                ch in '٠'..'٩' -> out.append('0' + (ch - '٠'))
+                ch in '۰'..'۹' -> out.append('0' + (ch - '۰'))
+                else -> out.append(ch)
+            }
+        }
+        return out.toString()
+    }
+}
+
+// ---------------------------------------------------------------------
+// Glyphs -> reading-order text (compact geometric reconstruction)
+// ---------------------------------------------------------------------
+
+data class AssistantGlyph(
+    val unicode: Int,
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float
+)
+
+/**
+ * Reconstructs page text from PDFium glyphs: group into lines by vertical
+ * overlap, order lines top-first (PDF origin is bottom-left), detect the
+ * dominant direction per line and reverse Arabic runs into logical order.
+ * Geometric heuristic (single column), same approach as the converter.
+ */
+fun glyphsToAssistantText(glyphs: List<AssistantGlyph>): String {
+    val usable = glyphs.filter {
+        it.unicode in 1..0x10FFFF && it.unicode !in 0xD800..0xDFFF &&
+            (it.unicode >= 0x20 || it.unicode == '\n'.code) &&
+            it.unicode !in 0x202A..0x202E && it.unicode != 0x200E &&
+            it.unicode != 0x200F
+    }
+    if (usable.isEmpty()) return ""
+    fun isArabic(cp: Int): Boolean =
+        (cp in 0x0600..0x06FF || cp in 0xFB50..0xFDFF || cp in 0xFE70..0xFEFF) &&
+            Character.isLetter(cp)
+    fun isLatin(cp: Int): Boolean =
+        cp in 0x41..0x5A || cp in 0x61..0x7A || cp in 0xC0..0x24F
+
+    val lines = ArrayList<MutableList<AssistantGlyph>>()
+    val bands = ArrayList<FloatArray>() // minY, maxY
+    for (g in usable.filter { it.unicode != '\n'.code }
+        .sortedByDescending { (it.top + it.bottom) / 2f }) {
+        val minY = minOf(g.top, g.bottom)
+        val maxY = maxOf(g.top, g.bottom)
+        var placed = false
+        for (i in lines.indices) {
+            val overlap = minOf(maxY, bands[i][1]) - maxOf(minY, bands[i][0])
+            val bandH = bands[i][1] - bands[i][0]
+            val h = maxY - minY
+            val joins = if (h > 0f && bandH > 0f) {
+                overlap >= 0.5f * minOf(h, bandH)
+            } else {
+                (minY + maxY) / 2f in bands[i][0]..bands[i][1]
+            }
+            if (joins) {
+                lines[i] += g
+                bands[i][0] = minOf(bands[i][0], minY)
+                bands[i][1] = maxOf(bands[i][1], maxY)
+                placed = true
+                break
+            }
+        }
+        if (!placed) {
+            lines += arrayListOf(g)
+            bands += floatArrayOf(minY, maxY)
+        }
+    }
+    return lines.indices.sortedByDescending { bands[it][1] }
+        .joinToString("\n") { li ->
+            val line = lines[li]
+            val rtl = line.count { isArabic(it.unicode) } >
+                line.count { isLatin(it.unicode) }
+            val visual = line.sortedBy { (it.left + it.right) / 2f }
+            // Runs of Arabic / non-Arabic in visual order.
+            val runs = ArrayList<MutableList<AssistantGlyph>>()
+            for (g in visual) {
+                val last = runs.lastOrNull()
+                if (last != null &&
+                    isArabic(last.first().unicode) == isArabic(g.unicode)
+                ) last += g else runs += arrayListOf(g)
+            }
+            val ordered = (if (rtl) runs.reversed() else runs)
+                .flatMap { run ->
+                    if (isArabic(run.first().unicode)) run.reversed() else run
+                }
+            val avgH = line.filter { it.unicode != ' '.code }
+                .map { maxOf(it.top, it.bottom) - minOf(it.top, it.bottom) }
+                .filter { it > 0f }.average().takeIf { !it.isNaN() } ?: 0.0
+            val out = StringBuilder()
+            var prev: AssistantGlyph? = null
+            for (g in ordered) {
+                if (g.unicode == ' '.code) {
+                    if (out.isNotEmpty() && out.last() != ' ') out.append(' ')
+                    prev = g
+                    continue
+                }
+                val p = prev
+                if (p != null && p.unicode != ' '.code && avgH > 0.0) {
+                    val gap = if (rtl) {
+                        minOf(p.left, p.right) - maxOf(g.left, g.right)
+                    } else {
+                        minOf(g.left, g.right) - maxOf(p.left, p.right)
+                    }
+                    if (gap > 0.3 * avgH && out.isNotEmpty() && out.last() != ' ') {
+                        out.append(' ')
+                    }
+                }
+                out.appendCodePoint(g.unicode)
+                prev = g
+            }
+            out.toString().trim()
+        }.trim()
+}
